@@ -113,11 +113,11 @@ jobs:
             app/src/main/java/com/inputblocker/root/Config.kt
           grep -n 'var regions' app/src/main/java/com/inputblocker/root/Config.kt || true
 
-      - name: Patch version bump (1.2 / code 3)
+      - name: Patch version bump (1.3 / code 4)
         run: |
           set -e
-          sed -i 's/versionCode = 2/versionCode = 3/' app/build.gradle.kts
-          sed -i 's/versionName = "1.1"/versionName = "1.2"/' app/build.gradle.kts
+          sed -i 's/versionCode = [0-9]*/versionCode = 4/' app/build.gradle.kts
+          sed -i 's/versionName = "[^"]*"/versionName = "1.3"/' app/build.gradle.kts
           grep -E 'version(Code|Name)' app/build.gradle.kts
 
       - name: Patch virtual touchscreen property (INPUT_PROP_DIRECT)
@@ -264,330 +264,346 @@ jobs:
           XMLEOF
           echo "layout replaced"
 
-      - name: Patch RegionEditorActivity (immersive fullscreen)
+      - name: Rewrite RegionEditorActivity.kt (immersive + threshold wiring)
         run: |
           set -e
-          cat > /tmp/patch_act.py << 'PYEOF'
-          import sys
-          p = 'app/src/main/java/com/inputblocker/root/RegionEditorActivity.kt'
-          src = open(p).read()
-          anchor = 'super.onCreate(savedInstanceState)'
-          if anchor not in src:
-              sys.exit('anchor not found in RegionEditorActivity')
-          insert = '''
-          androidx.core.view.WindowCompat.setDecorFitsSystemWindows(window, false)
-          val insetsController = androidx.core.view.WindowCompat.getInsetsController(window, window.decorView)
-          insetsController.hide(androidx.core.view.WindowInsetsCompat.Type.systemBars())
-          insetsController.systemBarsBehavior = androidx.core.view.WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE'''
-          src = src.replace(anchor, anchor + insert, 1)
-          open(p, 'w').write(src)
-          print('patched RegionEditorActivity')
-          PYEOF
-          python3 /tmp/patch_act.py
-          grep -n 'setDecorFitsSystemWindows' app/src/main/java/com/inputblocker/root/RegionEditorActivity.kt || { echo "fullscreen patch failed"; exit 1; }
+          cat > app/src/main/java/com/inputblocker/root/RegionEditorActivity.kt << 'KTEOF'
+          package com.inputblocker.root
 
-      - name: Patch RegionEditorActivity (threshold controls wiring)
-        run: |
-          set -e
-          cat > /tmp/patch_act2.py << 'PYEOF'
-          import sys
-          p = 'app/src/main/java/com/inputblocker/root/RegionEditorActivity.kt'
-          src = open(p).read()
-          anchor = 'findViewById<Spinner>(R.id.type_spinner).adapter'
-          if anchor not in src:
-              sys.exit('spinner anchor not found')
-          insert = '''val pressureSeek = findViewById<android.widget.SeekBar>(R.id.pressure_seek)
-          val pressureVal = findViewById<android.widget.TextView>(R.id.pressure_val)
-          val durationEdit = findViewById<android.widget.EditText>(R.id.duration_edit)
+          import android.os.Bundle
+          import android.widget.*
+          import androidx.appcompat.app.AppCompatActivity
 
-          fun refreshThresholds() {
-              val idx = view.selected
-              if (idx in profile.regions.indices) {
-                  val r = profile.regions[idx]
-                  pressureSeek.progress = (r.minPressure * 100f).toInt().coerceIn(0, 100)
-                  pressureVal.text = "%.2f".format(r.minPressure)
-                  if (durationEdit.text.toString() != r.maxDuration.toString()) {
-                      durationEdit.setText(r.maxDuration.toString())
+          class RegionEditorActivity : AppCompatActivity() {
+              private lateinit var view: RegionEditorView
+              private var profileName = "default"
+              private var profile = Profile("default")
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  androidx.core.view.WindowCompat.setDecorFitsSystemWindows(window, false)
+                  val insetsController = androidx.core.view.WindowCompat.getInsetsController(window, window.decorView)
+                  insetsController.hide(androidx.core.view.WindowInsetsCompat.Type.systemBars())
+                  insetsController.systemBarsBehavior = androidx.core.view.WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+                  setContentView(R.layout.activity_region_editor)
+
+                  profileName = intent.getStringExtra("profile") ?: "default"
+                  profile = ProfileManager.load(this, profileName)
+
+                  view = findViewById(R.id.editor_view)
+                  view.regions = profile.regions
+                  view.onChange = {
+                      profile.regions = view.regions
+                      ProfileManager.save(this, profile)
                   }
-              } else {
-                  pressureVal.text = "-"
+
+                  val pressureSeek = findViewById<SeekBar>(R.id.pressure_seek)
+                  val pressureVal = findViewById<TextView>(R.id.pressure_val)
+                  val durationEdit = findViewById<EditText>(R.id.duration_edit)
+
+                  fun refreshThresholds() {
+                      val idx = view.selected
+                      if (idx in profile.regions.indices) {
+                          val r = profile.regions[idx]
+                          pressureSeek.progress = (r.minPressure * 100f).toInt().coerceIn(0, 100)
+                          pressureVal.text = "%.2f".format(r.minPressure)
+                          if (durationEdit.text.toString() != r.maxDuration.toString()) {
+                              durationEdit.setText(r.maxDuration.toString())
+                          }
+                      } else {
+                          pressureVal.text = "-"
+                      }
+                  }
+
+                  view.onSelectionChanged = { refreshThresholds() }
+
+                  pressureSeek.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                      override fun onProgressChanged(sb: SeekBar?, p: Int, fromUser: Boolean) {
+                          if (!fromUser) return
+                          val idx = view.selected
+                          if (idx in profile.regions.indices) {
+                              profile.regions[idx].minPressure = p / 100f
+                              pressureVal.text = "%.2f".format(p / 100f)
+                              view.invalidate()
+                              ProfileManager.save(this@RegionEditorActivity, profile)
+                          }
+                      }
+                      override fun onStartTrackingTouch(sb: SeekBar?) {}
+                      override fun onStopTrackingTouch(sb: SeekBar?) {}
+                  })
+
+                  durationEdit.addTextChangedListener(object : android.text.TextWatcher {
+                      override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+                      override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
+                      override fun afterTextChanged(s: android.text.Editable?) {
+                          val idx = view.selected
+                          if (idx in profile.regions.indices) {
+                              val v = s?.toString()?.toIntOrNull() ?: 0
+                              profile.regions[idx].maxDuration = v
+                              ProfileManager.save(this@RegionEditorActivity, profile)
+                          }
+                      }
+                  })
+
+                  refreshThresholds()
+
+                  findViewById<Spinner>(R.id.type_spinner).adapter =
+                      ArrayAdapter(this, android.R.layout.simple_spinner_dropdown_item,
+                          listOf("Rectangle", "Circle", "Ellipse"))
+
+                  findViewById<Button>(R.id.add_center).setOnClickListener {
+                      val type = findViewById<Spinner>(R.id.type_spinner).selectedItemPosition
+                      val excl = findViewById<CheckBox>(R.id.exclude_check).isChecked
+                      view.addAtCenter(type, excl)
+                  }
+                  findViewById<Button>(R.id.delete).setOnClickListener { view.deleteSelected() }
+                  findViewById<Button>(R.id.save).setOnClickListener {
+                      profile.regions = view.regions
+                      ProfileManager.save(this, profile)
+                      ProfileManager.activate(this, profileName)
+                      Toast.makeText(this, "Saved", Toast.LENGTH_SHORT).show()
+                      finish()
+                  }
               }
           }
+          KTEOF
+          echo "RegionEditorActivity.kt rewritten"
+          grep -c 'pressureSeek' app/src/main/java/com/inputblocker/root/RegionEditorActivity.kt
 
-          view.onSelectionChanged = { refreshThresholds() }
-
-          pressureSeek.setOnSeekBarChangeListener(object : android.widget.SeekBar.OnSeekBarChangeListener {
-              override fun onProgressChanged(sb: android.widget.SeekBar?, p: Int, fromUser: Boolean) {
-                  if (!fromUser) return
-                  val idx = view.selected
-                  if (idx in profile.regions.indices) {
-                      profile.regions[idx].minPressure = p / 100f
-                      pressureVal.text = "%.2f".format(p / 100f)
-                      view.invalidate()
-                      ProfileManager.save(this@RegionEditorActivity, profile)
-                  }
-              }
-              override fun onStartTrackingTouch(sb: android.widget.SeekBar?) {}
-              override fun onStopTrackingTouch(sb: android.widget.SeekBar?) {}
-          })
-
-          durationEdit.addTextChangedListener(object : android.text.TextWatcher {
-              override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
-              override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
-              override fun afterTextChanged(s: android.text.Editable?) {
-                  val idx = view.selected
-                  if (idx in profile.regions.indices) {
-                      val v = s?.toString()?.toIntOrNull() ?: 0
-                      profile.regions[idx].maxDuration = v
-                      ProfileManager.save(this@RegionEditorActivity, profile)
-                  }
-              }
-          })
-
-          refreshThresholds()
-
-                  '''
-          src = src.replace(anchor, insert + anchor, 1)
-          open(p, 'w').write(src)
-          print('patched RegionEditorActivity thresholds')
-          PYEOF
-          python3 /tmp/patch_act2.py
-          grep -n 'pressureSeek' app/src/main/java/com/inputblocker/root/RegionEditorActivity.kt || { echo "threshold wiring patch failed"; exit 1; }
-
-      - name: Patch RegionEditorView (clamp drag to screen bounds)
+      - name: Rewrite RegionEditorView.kt (drag clamp + resize + thresholds)
         run: |
           set -e
-          cat > /tmp/patch_view.py << 'PYEOF'
-          import sys
-          p = 'app/src/main/java/com/inputblocker/root/RegionEditorView.kt'
-          src = open(p).read()
-          old = '''                    val r = regions[selected]
-          r.x1 += dnx; r.y1 += dny
-          r.x2 += dnx; r.y2 += dny'''
-          new = '''                    val r = regions[selected]
-          var nx1 = r.x1 + dnx
-          var nx2 = r.x2 + dnx
-          if (nx1 < 0f) { nx2 -= nx1; nx1 = 0f }
-          if (nx2 > 1f) { nx1 -= (nx2 - 1f); nx2 = 1f }
-          r.x1 = maxOf(0f, nx1); r.x2 = minOf(1f, nx2)
-          var ny1 = r.y1 + dny
-          var ny2 = r.y2 + dny
-          if (ny1 < 0f) { ny2 -= ny1; ny1 = 0f }
-          if (ny2 > 1f) { ny1 -= (ny2 - 1f); ny2 = 1f }
-          r.y1 = maxOf(0f, ny1); r.y2 = minOf(1f, ny2)'''
-          if old not in src:
-              sys.exit('drag block not found in RegionEditorView')
-          src = src.replace(old, new, 1)
-          open(p, 'w').write(src)
-          print('patched RegionEditorView clamp')
-          PYEOF
-          python3 /tmp/patch_view.py
-          grep -n 'var nx1 = r.x1' app/src/main/java/com/inputblocker/root/RegionEditorView.kt || { echo "clamp patch failed"; exit 1; }
+          cat > app/src/main/java/com/inputblocker/root/RegionEditorView.kt << 'KTEOF'
+          package com.inputblocker.root
 
-      - name: Patch RegionEditorView (corner handle resize)
-        run: |
-          set -e
-          cat > /tmp/patch_resize.py << 'PYEOF'
-          import sys
-          p = 'app/src/main/java/com/inputblocker/root/RegionEditorView.kt'
-          src = open(p).read()
+          import android.content.Context
+          import android.graphics.*
+          import android.util.AttributeSet
+          import android.view.MotionEvent
+          import android.view.Surface
+          import android.view.View
+          import android.view.WindowManager
 
-          old = '    private var dragging = false\n'
-          new = '''    private var dragging = false
-          private var resizing = false
-          private var resizeCorner = -1
-          '''
-          if old not in src:
-              sys.exit('state anchor not found')
-          src = src.replace(old, new, 1)
+          class RegionEditorView(context: Context, attrs: AttributeSet?) : View(context, attrs) {
 
-          old = '''    private val paintSelected = Paint().apply {
-              style = Paint.Style.STROKE; strokeWidth = 8f; color = Color.YELLOW
-          }
-          '''
-          new = '''    private val paintSelected = Paint().apply {
-              style = Paint.Style.STROKE; strokeWidth = 8f; color = Color.YELLOW
-          }
-          private val paintHandle = Paint().apply {
-              style = Paint.Style.FILL; color = Color.YELLOW
-          }
-          '''
-          if old not in src:
-              sys.exit('paintSelected anchor not found')
-          src = src.replace(old, new, 1)
+              var regions: MutableList<Region> = mutableListOf()
+              var onChange: (() -> Unit)? = null
+              var onSelectionChanged: (() -> Unit)? = null
+              var rotation: Int = Surface.ROTATION_0
+              var selected: Int = -1
+                  private set
 
-          old = '''            if (i == selected) {
-                      canvas.drawRect(
-                          rect.left - 4, rect.top - 4,
-                          rect.right + 4, rect.bottom + 4, paintSelected)
-                  }'''
-          new = '''            if (i == selected) {
-                      canvas.drawRect(
-                          rect.left - 4, rect.top - 4,
-                          rect.right + 4, rect.bottom + 4, paintSelected)
-                      val hs = 28f
-                      canvas.drawRect(rect.left - hs/2, rect.top - hs/2, rect.left + hs/2, rect.top + hs/2, paintHandle)
-                      canvas.drawRect(rect.right - hs/2, rect.top - hs/2, rect.right + hs/2, rect.top + hs/2, paintHandle)
-                      canvas.drawRect(rect.left - hs/2, rect.bottom - hs/2, rect.left + hs/2, rect.bottom + hs/2, paintHandle)
-                      canvas.drawRect(rect.right - hs/2, rect.bottom - hs/2, rect.right + hs/2, rect.bottom + hs/2, paintHandle)
-                  }'''
-          if old not in src:
-              sys.exit('draw anchor not found')
-          src = src.replace(old, new, 1)
+              private var lastSx = 0f
+              private var lastSy = 0f
+              private var dragging = false
+              private var resizing = false
+              private var resizeCorner = -1
 
-          old = '''            MotionEvent.ACTION_DOWN -> {
-                      selected = regions.indexOfLast { it.contains(nnx, nny) }
-                      lastSx = snx; lastSy = sny
-                      dragging = selected >= 0
-                      invalidate()
-                      return true
-                  }'''
-          new = '''            MotionEvent.ACTION_DOWN -> {
-                      resizing = false
-                      resizeCorner = -1
-                      if (selected in regions.indices) {
-                          val sr = regions[selected]
-                          val (ax, ay) = n2s(sr.x1, sr.y1)
-                          val (bx, by) = n2s(sr.x2, sr.y2)
-                          val cxs = floatArrayOf(minOf(ax, bx) * width, maxOf(ax, bx) * width)
-                          val cys = floatArrayOf(minOf(ay, by) * height, maxOf(ay, by) * height)
-                          val cornersX = floatArrayOf(cxs[0], cxs[1], cxs[0], cxs[1])
-                          val cornersY = floatArrayOf(cys[0], cys[0], cys[1], cys[1])
-                          val tol = 55f
-                          for (ci in 0 until 4) {
-                              if (kotlin.math.abs(ev.x - cornersX[ci]) < tol &&
-                                  kotlin.math.abs(ev.y - cornersY[ci]) < tol) {
-                                  resizing = true
-                                  resizeCorner = ci
-                                  invalidate()
-                                  return true
+              private val paintRect = Paint().apply {
+                  style = Paint.Style.STROKE; strokeWidth = 4f; color = Color.CYAN
+              }
+              private val paintExclude = Paint().apply {
+                  style = Paint.Style.STROKE; strokeWidth = 4f; color = Color.MAGENTA
+              }
+              private val paintFill = Paint().apply {
+                  style = Paint.Style.FILL; color = 0x3300FFFF
+              }
+              private val paintSelected = Paint().apply {
+                  style = Paint.Style.STROKE; strokeWidth = 8f; color = Color.YELLOW
+              }
+              private val paintHandle = Paint().apply {
+                  style = Paint.Style.FILL; color = Color.YELLOW
+              }
+
+              private fun refreshRotation() {
+                  val d = if (android.os.Build.VERSION.SDK_INT >= 30) display
+                          else (context.getSystemService(Context.WINDOW_SERVICE) as WindowManager).defaultDisplay
+                  rotation = d?.rotation ?: Surface.ROTATION_0
+              }
+
+              private fun s2n(snx: Float, sny: Float): Pair<Float, Float> = when (rotation) {
+                  Surface.ROTATION_0 -> snx to sny
+                  Surface.ROTATION_90 -> (1f - sny) to snx
+                  Surface.ROTATION_180 -> (1f - snx) to (1f - sny)
+                  Surface.ROTATION_270 -> sny to (1f - snx)
+                  else -> snx to sny
+              }
+
+              private fun n2s(nnx: Float, nny: Float): Pair<Float, Float> = when (rotation) {
+                  Surface.ROTATION_0 -> nnx to nny
+                  Surface.ROTATION_90 -> nny to (1f - nnx)
+                  Surface.ROTATION_180 -> (1f - nnx) to (1f - nny)
+                  Surface.ROTATION_270 -> (1f - nny) to nnx
+                  else -> nnx to nny
+              }
+
+              private fun regionToScreenBox(r: Region): RectF {
+                  val (ax, ay) = n2s(r.x1, r.y1)
+                  val (bx, by) = n2s(r.x2, r.y2)
+                  val sx1 = minOf(ax, bx) * width
+                  val sx2 = maxOf(ax, bx) * width
+                  val sy1 = minOf(ay, by) * height
+                  val sy2 = maxOf(ay, by) * height
+                  return RectF(sx1, sy1, sx2, sy2)
+              }
+
+              override fun onDraw(canvas: Canvas) {
+                  super.onDraw(canvas)
+                  refreshRotation()
+                  for ((i, r) in regions.withIndex()) {
+                      val rect = regionToScreenBox(r)
+                      val p = if (r.isExclude) paintExclude else paintRect
+                      when (r.type) {
+                          0 -> {
+                              canvas.drawRect(rect, paintFill)
+                              canvas.drawRect(rect, p)
+                          }
+                          1, 2 -> {
+                              canvas.drawOval(rect, paintFill)
+                              canvas.drawOval(rect, p)
+                          }
+                      }
+                      if (i == selected) {
+                          canvas.drawRect(
+                              rect.left - 4, rect.top - 4,
+                              rect.right + 4, rect.bottom + 4, paintSelected)
+                          val hs = 28f
+                          canvas.drawRect(rect.left - hs/2, rect.top - hs/2, rect.left + hs/2, rect.top + hs/2, paintHandle)
+                          canvas.drawRect(rect.right - hs/2, rect.top - hs/2, rect.right + hs/2, rect.top + hs/2, paintHandle)
+                          canvas.drawRect(rect.left - hs/2, rect.bottom - hs/2, rect.left + hs/2, rect.bottom + hs/2, paintHandle)
+                          canvas.drawRect(rect.right - hs/2, rect.bottom - hs/2, rect.right + hs/2, rect.bottom + hs/2, paintHandle)
+                      }
+                  }
+              }
+
+              override fun onTouchEvent(ev: MotionEvent): Boolean {
+                  refreshRotation()
+                  val snx = ev.x / width
+                  val sny = ev.y / height
+                  val (nnx, nny) = s2n(snx, sny)
+
+                  when (ev.action) {
+                      MotionEvent.ACTION_DOWN -> {
+                          resizing = false
+                          resizeCorner = -1
+                          if (selected in regions.indices) {
+                              val sr = regions[selected]
+                              val (ax, ay) = n2s(sr.x1, sr.y1)
+                              val (bx, by) = n2s(sr.x2, sr.y2)
+                              val cxs = floatArrayOf(minOf(ax, bx) * width, maxOf(ax, bx) * width)
+                              val cys = floatArrayOf(minOf(ay, by) * height, maxOf(ay, by) * height)
+                              val cornersX = floatArrayOf(cxs[0], cxs[1], cxs[0], cxs[1])
+                              val cornersY = floatArrayOf(cys[0], cys[0], cys[1], cys[1])
+                              val tol = 55f
+                              for (ci in 0 until 4) {
+                                  if (kotlin.math.abs(ev.x - cornersX[ci]) < tol &&
+                                      kotlin.math.abs(ev.y - cornersY[ci]) < tol) {
+                                      resizing = true
+                                      resizeCorner = ci
+                                      invalidate()
+                                      return true
+                                  }
                               }
                           }
-                      }
-                      selected = regions.indexOfLast { it.contains(nnx, nny) }
-                      lastSx = snx; lastSy = sny
-                      dragging = selected >= 0
-                      invalidate()
-                      return true
-                  }'''
-          if old not in src:
-              sys.exit('DOWN anchor not found')
-          src = src.replace(old, new, 1)
-
-          old = '''            MotionEvent.ACTION_MOVE -> {
-                      if (dragging && selected >= 0) {'''
-          new = '''            MotionEvent.ACTION_MOVE -> {
-                      if (resizing && selected >= 0 && resizeCorner >= 0) {
-                          val r = regions[selected]
-                          when (resizeCorner) {
-                              0 -> { r.x1 = nnx; r.y1 = nny }
-                              1 -> { r.x2 = nnx; r.y1 = nny }
-                              2 -> { r.x1 = nnx; r.y2 = nny }
-                              3 -> { r.x2 = nnx; r.y2 = nny }
-                          }
-                          if (r.x1 > r.x2) { val t = r.x1; r.x1 = r.x2; r.x2 = t }
-                          if (r.y1 > r.y2) { val t = r.y1; r.y1 = r.y2; r.y2 = t }
-                          if (r.type == 1) {
-                              val cx = (r.x1 + r.x2) / 2f
-                              val cy = (r.y1 + r.y2) / 2f
-                              val rad = minOf(r.x2 - r.x1, r.y2 - r.y1) / 2f
-                              r.x1 = (cx - rad).coerceIn(0f, 1f)
-                              r.x2 = (cx + rad).coerceIn(0f, 1f)
-                              r.y1 = (cy - rad).coerceIn(0f, 1f)
-                              r.y2 = (cy + rad).coerceIn(0f, 1f)
-                          } else {
-                              r.x1 = r.x1.coerceIn(0f, 1f)
-                              r.x2 = r.x2.coerceIn(0f, 1f)
-                              r.y1 = r.y1.coerceIn(0f, 1f)
-                              r.y2 = r.y2.coerceIn(0f, 1f)
-                          }
-                          invalidate()
-                          onChange?.invoke()
-                          return true
-                      }
-                      if (dragging && selected >= 0) {'''
-          if old not in src:
-              sys.exit('MOVE anchor not found')
-          src = src.replace(old, new, 1)
-
-          old = '''            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                      dragging = false
-                      return true
-                  }'''
-          new = '''            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                      dragging = false
-                      resizing = false
-                      resizeCorner = -1
-                      return true
-                  }'''
-          if old not in src:
-              sys.exit('UP anchor not found')
-          src = src.replace(old, new, 1)
-
-          open(p, 'w').write(src)
-          print('patched RegionEditorView resize')
-          PYEOF
-          python3 /tmp/patch_resize.py
-          grep -n 'resizeCorner' app/src/main/java/com/inputblocker/root/RegionEditorView.kt || { echo "resize patch failed"; exit 1; }
-
-      - name: Patch RegionEditorView (threshold exposure + defaults)
-        run: |
-          set -e
-          cat > /tmp/patch_view_thresh.py << 'PYEOF'
-          import sys
-          p = 'app/src/main/java/com/inputblocker/root/RegionEditorView.kt'
-          src = open(p).read()
-
-          if 'private var selected = -1' not in src:
-              sys.exit('selected anchor not found')
-          src = src.replace('private var selected = -1', 'var selected = -1', 1)
-
-          if 'var onChange: (() -> Unit)? = null' not in src:
-              sys.exit('onChange anchor not found')
-          src = src.replace(
-              'var onChange: (() -> Unit)? = null',
-              'var onChange: (() -> Unit)? = null\n    var onSelectionChanged: (() -> Unit)? = null',
-              1)
-
-          if 'isExclude = exclude))' not in src:
-              sys.exit('addAtCenter anchor not found')
-          src = src.replace(
-              'isExclude = exclude))',
-              'minPressure = 0.10f, maxDuration = 0, isExclude = exclude))',
-              1)
-
-          old = "selected = regions.size - 1\n        invalidate()\n        onChange?.invoke()"
-          new = "selected = regions.size - 1\n        invalidate()\n        onChange?.invoke()\n        onSelectionChanged?.invoke()"
-          if old not in src:
-              sys.exit('addAtCenter selection block not found')
-          src = src.replace(old, new, 1)
-
-          old = "            selected = -1\n            invalidate()\n            onChange?.invoke()"
-          new = "            selected = -1\n            invalidate()\n            onChange?.invoke()\n            onSelectionChanged?.invoke()"
-          if old not in src:
-              sys.exit('deleteSelected block not found')
-          src = src.replace(old, new, 1)
-
-          old = """                selected = regions.indexOfLast { it.contains(nnx, nny) }
-                          lastSx = snx; lastSy = sny
-                          dragging = selected >= 0
-                          invalidate()
-                          return true"""
-          new = """                selected = regions.indexOfLast { it.contains(nnx, nny) }
+                          selected = regions.indexOfLast { it.contains(nnx, nny) }
                           onSelectionChanged?.invoke()
                           lastSx = snx; lastSy = sny
                           dragging = selected >= 0
                           invalidate()
-                          return true"""
-          if old not in src:
-              sys.exit('ACTION_DOWN selection block not found')
-          src = src.replace(old, new, 1)
+                          return true
+                      }
+                      MotionEvent.ACTION_MOVE -> {
+                          if (resizing && selected >= 0 && resizeCorner >= 0) {
+                              val r = regions[selected]
+                              when (resizeCorner) {
+                                  0 -> { r.x1 = nnx; r.y1 = nny }
+                                  1 -> { r.x2 = nnx; r.y1 = nny }
+                                  2 -> { r.x1 = nnx; r.y2 = nny }
+                                  3 -> { r.x2 = nnx; r.y2 = nny }
+                              }
+                              if (r.x1 > r.x2) { val t = r.x1; r.x1 = r.x2; r.x2 = t }
+                              if (r.y1 > r.y2) { val t = r.y1; r.y1 = r.y2; r.y2 = t }
+                              if (r.type == 1) {
+                                  val cx = (r.x1 + r.x2) / 2f
+                                  val cy = (r.y1 + r.y2) / 2f
+                                  val rad = minOf(r.x2 - r.x1, r.y2 - r.y1) / 2f
+                                  r.x1 = (cx - rad).coerceIn(0f, 1f)
+                                  r.x2 = (cx + rad).coerceIn(0f, 1f)
+                                  r.y1 = (cy - rad).coerceIn(0f, 1f)
+                                  r.y2 = (cy + rad).coerceIn(0f, 1f)
+                              } else {
+                                  r.x1 = r.x1.coerceIn(0f, 1f)
+                                  r.x2 = r.x2.coerceIn(0f, 1f)
+                                  r.y1 = r.y1.coerceIn(0f, 1f)
+                                  r.y2 = r.y2.coerceIn(0f, 1f)
+                              }
+                              invalidate()
+                              onChange?.invoke()
+                              return true
+                          }
+                          if (dragging && selected >= 0) {
+                              val (lastNx, lastNy) = s2n(lastSx, lastSy)
+                              val dnx = nnx - lastNx
+                              val dny = nny - lastNy
+                              val r = regions[selected]
+                              var nx1 = r.x1 + dnx
+                              var nx2 = r.x2 + dnx
+                              if (nx1 < 0f) { nx2 -= nx1; nx1 = 0f }
+                              if (nx2 > 1f) { nx1 -= (nx2 - 1f); nx2 = 1f }
+                              r.x1 = maxOf(0f, nx1); r.x2 = minOf(1f, nx2)
+                              var ny1 = r.y1 + dny
+                              var ny2 = r.y2 + dny
+                              if (ny1 < 0f) { ny2 -= ny1; ny1 = 0f }
+                              if (ny2 > 1f) { ny1 -= (ny2 - 1f); ny2 = 1f }
+                              r.y1 = maxOf(0f, ny1); r.y2 = minOf(1f, ny2)
+                              lastSx = snx; lastSy = sny
+                              invalidate()
+                              onChange?.invoke()
+                          }
+                          return true
+                      }
+                      MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                          dragging = false
+                          resizing = false
+                          resizeCorner = -1
+                          return true
+                      }
+                  }
+                  return super.onTouchEvent(ev)
+              }
 
-          open(p, 'w').write(src)
-          print('patched RegionEditorView thresholds')
-          PYEOF
-          python3 /tmp/patch_view_thresh.py
-          grep -n 'onSelectionChanged' app/src/main/java/com/inputblocker/root/RegionEditorView.kt || { echo "threshold view patch failed"; exit 1; }
+              fun addAtCenter(type: Int, exclude: Boolean) {
+                  refreshRotation()
+                  val (nnx, nny) = s2n(0.5f, 0.5f)
+                  val w = 0.15f; val h = 0.10f
+                  regions.add(Region(
+                      type = type,
+                      x1 = maxOf(0f, nnx - w / 2),
+                      y1 = maxOf(0f, nny - h / 2),
+                      x2 = minOf(1f, nnx + w / 2),
+                      y2 = minOf(1f, nny + h / 2),
+                      minPressure = 0.10f,
+                      maxDuration = 0,
+                      isExclude = exclude))
+                  selected = regions.size - 1
+                  invalidate()
+                  onChange?.invoke()
+                  onSelectionChanged?.invoke()
+              }
+
+              fun deleteSelected() {
+                  if (selected in regions.indices) {
+                      regions.removeAt(selected)
+                      selected = -1
+                      invalidate()
+                      onChange?.invoke()
+                      onSelectionChanged?.invoke()
+                  }
+              }
+          }
+          KTEOF
+          echo "RegionEditorView.kt rewritten"
+          grep -c 'onSelectionChanged' app/src/main/java/com/inputblocker/root/RegionEditorView.kt
 
       - name: Build native daemon (armv7a)
         run: |
@@ -603,6 +619,6 @@ jobs:
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
-          name: InputBlockerRoot-debug-apk-v5
+          name: InputBlockerRoot-debug-apk-v6
           path: app/build/outputs/apk/debug/*.apk
           if-no-files-found: error
