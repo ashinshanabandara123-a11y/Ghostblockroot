@@ -21,7 +21,29 @@ jobs:
           java-version: '17'
 
       - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
+        run: |
+          set -e
+          # Locate cmdline-tools (runner ships them under latest/ or a version dir)
+          CT_DIR=""
+          for d in "$ANDROID_HOME/cmdline-tools/latest" \
+                   "$ANDROID_HOME/cmdline-tools/16.0" \
+                   "$ANDROID_HOME/cmdline-tools/20.0"; do
+            if [ -x "$d/bin/sdkmanager" ]; then CT_DIR="$d"; break; fi
+          done
+          if [ -z "$CT_DIR" ]; then
+            echo "::error::No cmdline-tools found under $ANDROID_HOME/cmdline-tools"
+            ls -la "$ANDROID_HOME/cmdline-tools" || true
+            exit 1
+          fi
+          echo "Using sdkmanager from: $CT_DIR"
+          echo "CT_DIR=$CT_DIR" >> $GITHUB_ENV
+
+          "$CT_DIR/bin/sdkmanager" \
+            "platform-tools" \
+            "platforms;android-33" \
+            "build-tools;33.0.2" > /dev/null
+
+          yes | "$CT_DIR/bin/sdkmanager" --licenses > /dev/null || true
 
       - name: Set up Gradle 8.1
         uses: gradle/actions/setup-gradle@v3
@@ -30,8 +52,12 @@ jobs:
 
       - name: Install NDK r25 (for armv7a clang++)
         run: |
-          sdkmanager --install "ndk;25.2.9519653" > /dev/null
-          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/25.2.9519653" >> $GITHUB_ENV
+          set -e
+          "$CT_DIR/bin/sdkmanager" "ndk;25.2.9519653" > /dev/null
+          NDK_DIR="$ANDROID_HOME/ndk/25.2.9519653"
+          test -d "$NDK_DIR"
+          echo "ANDROID_NDK_HOME=$NDK_DIR" >> $GITHUB_ENV
+          ls -la "$NDK_DIR/toolchains/llvm/prebuilt/"
 
       - name: Extract project zip
         run: |
@@ -65,9 +91,11 @@ jobs:
 
       - name: Build native daemon (armv7a)
         run: |
+          set -e
           chmod +x build_daemon.sh
           bash build_daemon.sh
           ls -lh app/src/main/assets/
+          test -s app/src/main/assets/inputblockerd-armv7 || { echo "daemon binary empty"; exit 1; }
 
       - name: Build APK
         run: gradle assembleDebug --no-daemon --stacktrace
