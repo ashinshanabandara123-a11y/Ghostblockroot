@@ -106,6 +106,13 @@ jobs:
           EOF
           tail -25 app/build.gradle.kts
 
+      - name: Patch Profile.regions val -> var
+        run: |
+          set -e
+          sed -i 's/val regions: MutableList<Region>/var regions: MutableList<Region>/' \
+            app/src/main/java/com/inputblocker/root/Config.kt
+          grep -n 'var regions' app/src/main/java/com/inputblocker/root/Config.kt || true
+
       - name: Build native daemon (armv7a)
         run: |
           set -e
