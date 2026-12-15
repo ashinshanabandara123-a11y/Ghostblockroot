@@ -23,7 +23,6 @@ jobs:
       - name: Set up Android SDK
         run: |
           set -e
-          # Locate cmdline-tools (runner ships them under latest/ or a version dir)
           CT_DIR=""
           for d in "$ANDROID_HOME/cmdline-tools/latest" \
                    "$ANDROID_HOME/cmdline-tools/16.0" \
@@ -32,17 +31,13 @@ jobs:
           done
           if [ -z "$CT_DIR" ]; then
             echo "::error::No cmdline-tools found under $ANDROID_HOME/cmdline-tools"
-            ls -la "$ANDROID_HOME/cmdline-tools" || true
             exit 1
           fi
-          echo "Using sdkmanager from: $CT_DIR"
           echo "CT_DIR=$CT_DIR" >> $GITHUB_ENV
-
           "$CT_DIR/bin/sdkmanager" \
             "platform-tools" \
             "platforms;android-33" \
             "build-tools;33.0.2" > /dev/null
-
           yes | "$CT_DIR/bin/sdkmanager" --licenses > /dev/null || true
 
       - name: Set up Gradle 8.1
@@ -57,7 +52,6 @@ jobs:
           NDK_DIR="$ANDROID_HOME/ndk/25.2.9519653"
           test -d "$NDK_DIR"
           echo "ANDROID_NDK_HOME=$NDK_DIR" >> $GITHUB_ENV
-          ls -la "$NDK_DIR/toolchains/llvm/prebuilt/"
 
       - name: Extract project zip
         run: |
@@ -69,7 +63,7 @@ jobs:
             fi
           done
           if [ -z "$ZIP" ]; then
-            echo "::error::No zip file at repo root. Upload InputBlockerRoot.zip first."
+            echo "::error::No zip file at repo root."
             ls -la
             exit 1
           fi
@@ -88,6 +82,13 @@ jobs:
           test -f app/src/main/cpp/main.cpp || { echo "missing main.cpp"; exit 1; }
           test -f build_daemon.sh || { echo "missing build_daemon.sh"; exit 1; }
           echo "structure OK"
+
+      - name: Patch manifest (specialUse → dataSync for API 33)
+        run: |
+          set -e
+          sed -i 's/foregroundServiceType="specialUse"/foregroundServiceType="dataSync"/g' \
+            app/src/main/AndroidManifest.xml
+          grep foregroundServiceType app/src/main/AndroidManifest.xml || true
 
       - name: Build native daemon (armv7a)
         run: |
