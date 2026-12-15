@@ -83,7 +83,7 @@ jobs:
           test -f build_daemon.sh || { echo "missing build_daemon.sh"; exit 1; }
           echo "structure OK"
 
-      - name: Patch manifest (specialUse → dataSync for API 33)
+      - name: Patch manifest (specialUse -> dataSync for API 33)
         run: |
           set -e
           sed -i 's/foregroundServiceType="specialUse"/foregroundServiceType="dataSync"/g' \
@@ -94,17 +94,16 @@ jobs:
         run: |
           set -e
           cat >> app/build.gradle.kts <<'EOF'
-
-android {
-    compileOptions {
-        sourceCompatibility = JavaVersion.VERSION_17
-        targetCompatibility = JavaVersion.VERSION_17
-    }
-    kotlinOptions {
-        jvmTarget = "17"
-    }
-}
-EOF
+          android {
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions {
+                  jvmTarget = "17"
+              }
+          }
+          EOF
           tail -25 app/build.gradle.kts
 
       - name: Build native daemon (armv7a)
