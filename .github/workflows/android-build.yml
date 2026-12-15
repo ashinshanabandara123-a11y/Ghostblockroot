@@ -1,0 +1,80 @@
+name: Build APK
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, master]
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Set up Gradle 8.1
+        uses: gradle/actions/setup-gradle@v3
+        with:
+          gradle-version: '8.1'
+
+      - name: Install NDK r25 (for armv7a clang++)
+        run: |
+          sdkmanager --install "ndk;25.2.9519653" > /dev/null
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/25.2.9519653" >> $GITHUB_ENV
+
+      - name: Extract project zip
+        run: |
+          set -e
+          ZIP=""
+          for f in *.zip *.zip.txt *.ZIP; do
+            if [ -f "$f" ] && unzip -l "$f" >/dev/null 2>&1; then
+              ZIP="$f"; break
+            fi
+          done
+          if [ -z "$ZIP" ]; then
+            echo "::error::No zip file at repo root. Upload InputBlockerRoot.zip first."
+            ls -la
+            exit 1
+          fi
+          echo "Found: $ZIP"
+          unzip -q "$ZIP"
+          if [ -d "InputBlockerRoot" ]; then
+            cp -a InputBlockerRoot/. .
+            rm -rf InputBlockerRoot
+          fi
+          ls -la
+
+      - name: Verify structure
+        run: |
+          test -f settings.gradle.kts || { echo "missing settings.gradle.kts"; exit 1; }
+          test -f app/build.gradle.kts || { echo "missing app/build.gradle.kts"; exit 1; }
+          test -f app/src/main/cpp/main.cpp || { echo "missing main.cpp"; exit 1; }
+          test -f build_daemon.sh || { echo "missing build_daemon.sh"; exit 1; }
+          echo "structure OK"
+
+      - name: Build native daemon (armv7a)
+        run: |
+          chmod +x build_daemon.sh
+          bash build_daemon.sh
+          ls -lh app/src/main/assets/
+
+      - name: Build APK
+        run: gradle assembleDebug --no-daemon --stacktrace
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: InputBlockerRoot-debug-apk
+          path: app/build/outputs/apk/debug/*.apk
+          if-no-files-found: error
