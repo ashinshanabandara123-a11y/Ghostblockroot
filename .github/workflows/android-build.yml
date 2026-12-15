@@ -113,11 +113,11 @@ jobs:
             app/src/main/java/com/inputblocker/root/Config.kt
           grep -n 'var regions' app/src/main/java/com/inputblocker/root/Config.kt || true
 
-      - name: Patch version bump (1.3 / code 4)
+      - name: Patch version bump (1.4 / code 5)
         run: |
           set -e
-          sed -i 's/versionCode = [0-9]*/versionCode = 4/' app/build.gradle.kts
-          sed -i 's/versionName = "[^"]*"/versionName = "1.3"/' app/build.gradle.kts
+          sed -i 's/versionCode = [0-9]*/versionCode = 5/' app/build.gradle.kts
+          sed -i 's/versionName = "[^"]*"/versionName = "1.4"/' app/build.gradle.kts
           grep -E 'version(Code|Name)' app/build.gradle.kts
 
       - name: Patch virtual touchscreen property (INPUT_PROP_DIRECT)
@@ -166,7 +166,7 @@ jobs:
             app/src/main/java/com/inputblocker/root/DaemonInstaller.kt
           grep -n 'killall -9 inputblockerd' app/src/main/java/com/inputblocker/root/DaemonInstaller.kt || { echo "launcher patch failed"; exit 1; }
 
-      - name: Patch region editor layout (fullscreen + threshold controls)
+      - name: Patch region editor layout (control_bar id + threshold controls)
         run: |
           set -e
           cat > app/src/main/res/layout/activity_region_editor.xml << 'XMLEOF'
@@ -181,6 +181,7 @@ jobs:
                   android:layout_height="match_parent"/>
 
               <LinearLayout
+                  android:id="@+id/control_bar"
                   android:orientation="vertical"
                   android:layout_width="match_parent"
                   android:layout_height="wrap_content"
@@ -263,16 +264,21 @@ jobs:
           </FrameLayout>
           XMLEOF
           echo "layout replaced"
+          grep -n 'control_bar' app/src/main/res/layout/activity_region_editor.xml || { echo "control_bar id missing"; exit 1; }
 
-      - name: Rewrite RegionEditorActivity.kt (immersive + threshold wiring)
+      - name: Rewrite RegionEditorActivity.kt (status bar hidden, nav bar visible, inset padding)
         run: |
           set -e
           cat > app/src/main/java/com/inputblocker/root/RegionEditorActivity.kt << 'KTEOF'
           package com.inputblocker.root
 
           import android.os.Bundle
+          import android.view.View
           import android.widget.*
           import androidx.appcompat.app.AppCompatActivity
+          import androidx.core.view.ViewCompat
+          import androidx.core.view.WindowCompat
+          import androidx.core.view.WindowInsetsCompat
 
           class RegionEditorActivity : AppCompatActivity() {
               private lateinit var view: RegionEditorView
@@ -281,11 +287,18 @@ jobs:
 
               override fun onCreate(savedInstanceState: Bundle?) {
                   super.onCreate(savedInstanceState)
-                  androidx.core.view.WindowCompat.setDecorFitsSystemWindows(window, false)
-                  val insetsController = androidx.core.view.WindowCompat.getInsetsController(window, window.decorView)
-                  insetsController.hide(androidx.core.view.WindowInsetsCompat.Type.systemBars())
-                  insetsController.systemBarsBehavior = androidx.core.view.WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+                  WindowCompat.setDecorFitsSystemWindows(window, false)
+                  val insetsController = WindowCompat.getInsetsController(window, window.decorView)
+                  insetsController.hide(WindowInsetsCompat.Type.statusBars())
                   setContentView(R.layout.activity_region_editor)
+
+                  val four = (4 * resources.displayMetrics.density).toInt()
+                  val controlBar = findViewById<View>(R.id.control_bar)
+                  ViewCompat.setOnApplyWindowInsetsListener(controlBar) { v, insets ->
+                      val bars = insets.getInsets(WindowInsetsCompat.Type.systemBars())
+                      v.setPadding(four, four, four, four + bars.bottom)
+                      insets
+                  }
 
                   profileName = intent.getStringExtra("profile") ?: "default"
                   profile = ProfileManager.load(this, profileName)
@@ -368,7 +381,8 @@ jobs:
           }
           KTEOF
           echo "RegionEditorActivity.kt rewritten"
-          grep -c 'pressureSeek' app/src/main/java/com/inputblocker/root/RegionEditorActivity.kt
+          grep -c 'statusBars()' app/src/main/java/com/inputblocker/root/RegionEditorActivity.kt || { echo "statusBars patch failed"; exit 1; }
+          grep -c 'ViewCompat.setOnApplyWindowInsetsListener' app/src/main/java/com/inputblocker/root/RegionEditorActivity.kt || { echo "inset listener missing"; exit 1; }
 
       - name: Rewrite RegionEditorView.kt (drag clamp + resize + thresholds)
         run: |
@@ -619,6 +633,6 @@ jobs:
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
-          name: InputBlockerRoot-debug-apk-v6
+          name: InputBlockerRoot-debug-apk-v7
           path: app/build/outputs/apk/debug/*.apk
           if-no-files-found: error
