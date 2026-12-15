@@ -124,32 +124,28 @@ jobs:
       - name: Patch daemon self-exit on app uninstall
         run: |
           set -e
-          cat > /tmp/patch_main.py << 'PYEOF'
+          python3 - <<'PY'
           import sys
           p = 'app/src/main/cpp/main.cpp'
           src = open(p).read()
           anchor = 'if (hb > 0 && now_ms() - hb > 60000) {'
           idx = src.find(anchor)
-          if idx < 0:
-              sys.exit('anchor not found in main.cpp')
+          if idx < 0: sys.exit('anchor not found in main.cpp')
           depth = 0
           end = -1
           for i in range(idx, len(src)):
-              if src[i] == '{':
-                  depth += 1
+              if src[i] == '{': depth += 1
               elif src[i] == '}':
                   depth -= 1
                   if depth == 0:
                       end = i
                       break
-          if end < 0:
-              sys.exit('closing brace not found')
+          if end < 0: sys.exit('closing brace not found')
           insert = '\n            if (access("/data/data/com.inputblocker.root/files/inputblockerd", F_OK) != 0) {\n                fprintf(stderr, "app gone, exiting\\n");\n                g_running.store(false);\n            }'
           src = src[:end+1] + insert + src[end+1:]
           open(p, 'w').write(src)
           print('patched main.cpp')
-          PYEOF
-          python3 /tmp/patch_main.py
+          PY
           grep -n 'app gone, exiting' app/src/main/cpp/main.cpp || { echo "lifecycle patch failed"; exit 1; }
 
       - name: Patch daemon launcher (kill stale instance first)
@@ -158,6 +154,247 @@ jobs:
           sed -i 's|val cmd = "exec ${exe.absolutePath} " +|val cmd = "killall -9 inputblockerd 2>/dev/null; sleep 0.3; exec ${exe.absolutePath} " +|' \
             app/src/main/java/com/inputblocker/root/DaemonInstaller.kt
           grep -n 'killall -9 inputblockerd' app/src/main/java/com/inputblocker/root/DaemonInstaller.kt || { echo "launcher patch failed"; exit 1; }
+
+      - name: Patch key forwarding (copy all EV_KEY capabilities to uinput)
+        run: |
+          set -e
+          python3 - <<'PY'
+          p = 'app/src/main/cpp/devices.hpp'
+          s = open(p).read()
+          old = '''    ioctl(fd, UI_SET_KEYBIT, BTN_TOUCH);\n    ioctl(fd, UI_SET_KEYBIT, BTN_TOOL_FINGER);'''
+          new = '''    unsigned long keybit[8] = {0};\n    ioctl(phys_fd, EVIOCGBIT(EV_KEY, sizeof(keybit)), keybit);\n    for (int i = 0; i < KEY_MAX; i++) {\n        if (has_bit(keybit, i)) ioctl(fd, UI_SET_KEYBIT, i);\n    }'''
+          assert old in s, 'old keybit block not found'
+          s = s.replace(old, new)
+          open(p, 'w').write(s)
+          print('patched devices.hpp key capabilities')
+          PY
+          grep -n 'keybit\[8\]' app/src/main/cpp/devices.hpp || { echo "key capability patch failed"; exit 1; }
+
+      - name: Patch key forwarding (filter.hpp forwards non-BTN_TOUCH keys)
+        run: |
+          set -e
+          python3 - <<'PY'
+          p = 'app/src/main/cpp/filter.hpp'
+          s = open(p).read()
+          anchor = '''            if (ev.type == EV_SYN && ev.code == SYN_MT_REPORT) continue;'''
+          insert = '''\n            if (ev.type == EV_KEY && ev.code != BTN_TOUCH) {\n                write(ufd, &ev, sizeof(ev));\n                continue;\n            }'''
+          assert anchor in s, 'anchor not found in filter.hpp'
+          s = s.replace(anchor, anchor + insert)
+          open(p, 'w').write(s)
+          print('patched filter.hpp key forwarding')
+          PY
+          grep -n 'ev.code != BTN_TOUCH' app/src/main/cpp/filter.hpp || { echo "key forward patch failed"; exit 1; }
+
+      - name: Replace RegionEditorView.kt with resize-enabled version
+        run: |
+          set -e
+          cat > app/src/main/java/com/inputblocker/root/RegionEditorView.kt <<'KTEOF'
+          package com.inputblocker.root
+
+          import android.content.Context
+          import android.graphics.*
+          import android.util.AttributeSet
+          import android.view.MotionEvent
+          import android.view.Surface
+          import android.view.View
+          import android.view.WindowManager
+          import kotlin.math.hypot
+
+          class RegionEditorView(context: Context, attrs: AttributeSet?) : View(context, attrs) {
+
+              var regions: MutableList<Region> = mutableListOf()
+              var onChange: (() -> Unit)? = null
+              var rotation: Int = Surface.ROTATION_0
+
+              private var selected = -1
+              private var lastNx = 0f
+              private var lastNy = 0f
+              private var dragging = false
+              private var resizing = false
+              private var resizeCorner = -1
+
+              private val handleSize: Float = 48f * resources.displayMetrics.density
+
+              private val paintRect = Paint().apply {
+                  style = Paint.Style.STROKE; strokeWidth = 4f; color = Color.CYAN
+              }
+              private val paintExclude = Paint().apply {
+                  style = Paint.Style.STROKE; strokeWidth = 4f; color = Color.MAGENTA
+              }
+              private val paintFill = Paint().apply {
+                  style = Paint.Style.FILL; color = 0x3300FFFF
+              }
+              private val paintSelected = Paint().apply {
+                  style = Paint.Style.STROKE; strokeWidth = 8f; color = Color.YELLOW
+              }
+              private val paintHandle = Paint().apply {
+                  style = Paint.Style.FILL; color = Color.YELLOW
+              }
+
+              private fun refreshRotation() {
+                  val d = if (android.os.Build.VERSION.SDK_INT >= 30) display
+                          else (context.getSystemService(Context.WINDOW_SERVICE) as WindowManager).defaultDisplay
+                  rotation = d?.rotation ?: Surface.ROTATION_0
+              }
+
+              private fun s2n(snx: Float, sny: Float): Pair<Float, Float> = when (rotation) {
+                  Surface.ROTATION_0 -> snx to sny
+                  Surface.ROTATION_90 -> (1f - sny) to snx
+                  Surface.ROTATION_180 -> (1f - snx) to (1f - sny)
+                  Surface.ROTATION_270 -> sny to (1f - snx)
+                  else -> snx to sny
+              }
+
+              private fun n2s(nnx: Float, nny: Float): Pair<Float, Float> = when (rotation) {
+                  Surface.ROTATION_0 -> nnx to nny
+                  Surface.ROTATION_90 -> nny to (1f - nnx)
+                  Surface.ROTATION_180 -> (1f - nnx) to (1f - nny)
+                  Surface.ROTATION_270 -> (1f - nny) to nnx
+                  else -> nnx to nny
+              }
+
+              private fun regionToScreenBox(r: Region): RectF {
+                  val (ax, ay) = n2s(r.x1, r.y1)
+                  val (bx, by) = n2s(r.x2, r.y2)
+                  val sx1 = minOf(ax, bx) * width
+                  val sx2 = maxOf(ax, bx) * width
+                  val sy1 = minOf(ay, by) * height
+                  val sy2 = maxOf(ay, by) * height
+                  return RectF(sx1, sy1, sx2, sy2)
+              }
+
+              private fun nativeCorners(r: Region): List<Pair<Float, Float>> = listOf(
+                  r.x1 to r.y1,
+                  r.x2 to r.y1,
+                  r.x2 to r.y2,
+                  r.x1 to r.y2
+              )
+
+              private fun hitCorner(touchX: Float, touchY: Float): Int {
+                  val r = regions.getOrNull(selected) ?: return -1
+                  for ((i, c) in nativeCorners(r).withIndex()) {
+                      val (sx, sy) = n2s(c.first, c.second)
+                      val px = sx * width
+                      val py = sy * height
+                      if (hypot((touchX - px).toDouble(), (touchY - py).toDouble()) <= handleSize) return i
+                  }
+                  return -1
+              }
+
+              override fun onDraw(canvas: Canvas) {
+                  super.onDraw(canvas)
+                  refreshRotation()
+                  for ((i, r) in regions.withIndex()) {
+                      val rect = regionToScreenBox(r)
+                      val p = if (r.isExclude) paintExclude else paintRect
+                      when (r.type) {
+                          0 -> {
+                              canvas.drawRect(rect, paintFill)
+                              canvas.drawRect(rect, p)
+                          }
+                          1, 2 -> {
+                              canvas.drawOval(rect, paintFill)
+                              canvas.drawOval(rect, p)
+                          }
+                      }
+                      if (i == selected) {
+                          canvas.drawRect(rect.left - 4, rect.top - 4, rect.right + 4, rect.bottom + 4, paintSelected)
+                      }
+                  }
+                  val r = regions.getOrNull(selected) ?: return
+                  for (c in nativeCorners(r)) {
+                      val (sx, sy) = n2s(c.first, c.second)
+                      val px = sx * width
+                      val py = sy * height
+                      canvas.drawRect(px - handleSize / 2, py - handleSize / 2, px + handleSize / 2, py + handleSize / 2, paintHandle)
+                  }
+              }
+
+              override fun onTouchEvent(ev: MotionEvent): Boolean {
+                  refreshRotation()
+                  val (nx, ny) = s2n(ev.x / width, ev.y / height)
+
+                  when (ev.action) {
+                      MotionEvent.ACTION_DOWN -> {
+                          val hit = hitCorner(ev.x, ev.y)
+                          if (hit >= 0) {
+                              resizing = true
+                              resizeCorner = hit
+                              dragging = false
+                              lastNx = nx; lastNy = ny
+                          } else {
+                              selected = regions.indexOfLast { it.contains(nx, ny) }
+                              dragging = selected >= 0
+                              resizing = false
+                              lastNx = nx; lastNy = ny
+                          }
+                          invalidate()
+                          return true
+                      }
+                      MotionEvent.ACTION_MOVE -> {
+                          if (selected !in regions.indices) return true
+                          val r = regions[selected]
+                          val dx = nx - lastNx
+                          val dy = ny - lastNy
+                          if (resizing) {
+                              when (resizeCorner) {
+                                  0 -> { r.x1 += dx; r.y1 += dy }
+                                  1 -> { r.x2 += dx; r.y1 += dy }
+                                  2 -> { r.x2 += dx; r.y2 += dy }
+                                  3 -> { r.x1 += dx; r.y2 += dy }
+                              }
+                              if (r.x1 > r.x2) { val t = r.x1; r.x1 = r.x2; r.x2 = t }
+                              if (r.y1 > r.y2) { val t = r.y1; r.y1 = r.y2; r.y2 = t }
+                              r.x1 = r.x1.coerceIn(0f, 1f); r.y1 = r.y1.coerceIn(0f, 1f)
+                              r.x2 = r.x2.coerceIn(0f, 1f); r.y2 = r.y2.coerceIn(0f, 1f)
+                          } else if (dragging) {
+                              r.x1 += dx; r.y1 += dy
+                              r.x2 += dx; r.y2 += dy
+                              r.x1 = r.x1.coerceIn(0f, 1f); r.y1 = r.y1.coerceIn(0f, 1f)
+                              r.x2 = r.x2.coerceIn(0f, 1f); r.y2 = r.y2.coerceIn(0f, 1f)
+                          }
+                          lastNx = nx; lastNy = ny
+                          invalidate()
+                          onChange?.invoke()
+                          return true
+                      }
+                      MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                          dragging = false
+                          resizing = false
+                          resizeCorner = -1
+                          return true
+                      }
+                  }
+                  return super.onTouchEvent(ev)
+              }
+
+              fun addAtCenter(type: Int, exclude: Boolean) {
+                  refreshRotation()
+                  val (nnx, nny) = s2n(0.5f, 0.5f)
+                  val w = 0.15f; val h = 0.10f
+                  regions.add(Region(
+                      type = type,
+                      x1 = maxOf(0f, nnx - w / 2),
+                      y1 = maxOf(0f, nny - h / 2),
+                      x2 = minOf(1f, nnx + w / 2),
+                      y2 = minOf(1f, nny + h / 2),
+                      isExclude = exclude))
+                  selected = regions.size - 1
+                  invalidate()
+                  onChange?.invoke()
+              }
+
+              fun deleteSelected() {
+                  if (selected in regions.indices) {
+                      regions.removeAt(selected)
+                      selected = -1
+                      invalidate()
+                      onChange?.invoke()
+                  }
+              }
+          }
+          KTEOF
+          echo "replaced RegionEditorView.kt"
 
       - name: Build native daemon (armv7a)
         run: |
@@ -173,6 +410,6 @@ jobs:
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
-          name: InputBlockerRoot-debug-apk-v2
+          name: InputBlockerRoot-debug-apk-v3
           path: app/build/outputs/apk/debug/*.apk
           if-no-files-found: error
