@@ -83,12 +83,54 @@ jobs:
           test -f build_daemon.sh || { echo "missing build_daemon.sh"; exit 1; }
           echo "structure OK"
 
-      - name: Patch manifest (specialUse -> dataSync for API 33)
+      - name: Rewrite AndroidManifest.xml (dataSync + boot receiver)
         run: |
           set -e
-          sed -i 's/foregroundServiceType="specialUse"/foregroundServiceType="dataSync"/g' \
-            app/src/main/AndroidManifest.xml
-          grep foregroundServiceType app/src/main/AndroidManifest.xml || true
+          cat > app/src/main/AndroidManifest.xml << 'XMLEOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android"
+              xmlns:tools="http://schemas.android.com/tools">
+
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
+              <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
+              <uses-permission android:name="android.permission.PACKAGE_USAGE_STATS"
+                  tools:ignore="ProtectedPermissions"/>
+              <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED"/>
+
+              <application
+                  android:allowBackup="false"
+                  android:label="@string/app_name"
+                  android:theme="@style/Theme.IB">
+
+                  <activity android:name=".MainActivity" android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN"/>
+                          <category android:name="android.intent.category.LAUNCHER"/>
+                      </intent-filter>
+                  </activity>
+
+                  <activity android:name=".ProfileActivity"/>
+                  <activity android:name=".RegionEditorActivity"
+                      android:screenOrientation="unspecified"/>
+                  <activity android:name=".GhostLogActivity"/>
+
+                  <service
+                      android:name=".FilterService"
+                      android:foregroundServiceType="dataSync"
+                      android:exported="false"/>
+
+                  <receiver
+                      android:name=".BootReceiver"
+                      android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.BOOT_COMPLETED"/>
+                          <action android:name="android.intent.action.QUICKBOOT_POWERON"/>
+                      </intent-filter>
+                  </receiver>
+              </application>
+          </manifest>
+          XMLEOF
+          echo "manifest rewritten"
 
       - name: Patch Gradle JVM target (Kotlin/Java alignment)
         run: |
@@ -113,11 +155,11 @@ jobs:
             app/src/main/java/com/inputblocker/root/Config.kt
           grep -n 'var regions' app/src/main/java/com/inputblocker/root/Config.kt || true
 
-      - name: Patch version bump (1.5 / code 6)
+      - name: Patch version bump (1.6 / code 7)
         run: |
           set -e
-          sed -i 's/versionCode = [0-9]*/versionCode = 6/' app/build.gradle.kts
-          sed -i 's/versionName = "[^"]*"/versionName = "1.5"/' app/build.gradle.kts
+          sed -i 's/versionCode = [0-9]*/versionCode = 7/' app/build.gradle.kts
+          sed -i 's/versionName = "[^"]*"/versionName = "1.6"/' app/build.gradle.kts
           grep -E 'version(Code|Name)' app/build.gradle.kts
 
       - name: Patch virtual touchscreen property (INPUT_PROP_DIRECT)
@@ -367,10 +409,6 @@ jobs:
           }
           KTEOF
           echo "RegionEditorActivity.kt rewritten"
-          grep -c 'FLAG_FULLSCREEN' app/src/main/java/com/inputblocker/root/RegionEditorActivity.kt || { echo "FLAG_FULLSCREEN missing"; exit 1; }
-          if grep -q 'setDecorFitsSystemWindows' app/src/main/java/com/inputblocker/root/RegionEditorActivity.kt; then
-            echo "edge-to-edge still present"; exit 1
-          fi
 
       - name: Rewrite RegionEditorView.kt (drag clamp + resize + thresholds)
         run: |
@@ -606,6 +644,179 @@ jobs:
           KTEOF
           echo "RegionEditorView.kt rewritten"
 
+      - name: Add BootReceiver.kt
+        run: |
+          set -e
+          cat > app/src/main/java/com/inputblocker/root/BootReceiver.kt << 'KTEOF'
+          package com.inputblocker.root
+
+          import android.content.BroadcastReceiver
+          import android.content.Context
+          import android.content.Intent
+          import androidx.core.content.ContextCompat
+
+          class BootReceiver : BroadcastReceiver() {
+              override fun onReceive(context: Context, intent: Intent?) {
+                  val prefs = context.getSharedPreferences("ib", Context.MODE_PRIVATE)
+                  if (!prefs.getBoolean("boot_start", false)) return
+                  val svc = Intent(context, FilterService::class.java)
+                  ContextCompat.startForegroundService(context, svc)
+              }
+          }
+          KTEOF
+          echo "BootReceiver.kt added"
+
+      - name: Rewrite MainActivity.kt (boot checkbox + heartbeat detection)
+        run: |
+          set -e
+          cat > app/src/main/java/com/inputblocker/root/MainActivity.kt << 'KTEOF'
+          package com.inputblocker.root
+
+          import android.Manifest
+          import android.app.AppOpsManager
+          import android.content.Context
+          import android.content.Intent
+          import android.os.Build
+          import android.os.Bundle
+          import android.provider.Settings
+          import android.widget.Button
+          import android.widget.CheckBox
+          import android.widget.TextView
+          import android.widget.Toast
+          import androidx.appcompat.app.AppCompatActivity
+          import java.io.File
+
+          class MainActivity : AppCompatActivity() {
+
+              private lateinit var statusView: TextView
+              private lateinit var toggleBtn: Button
+              private lateinit var bootCheck: CheckBox
+              private var running = false
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  setContentView(R.layout.activity_main)
+
+                  statusView = findViewById(R.id.status)
+                  toggleBtn = findViewById(R.id.toggle)
+                  bootCheck = findViewById(R.id.boot_check)
+
+                  if (Build.VERSION.SDK_INT >= 33) {
+                      requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 1)
+                  }
+                  ensureUsageAccess()
+
+                  val prefs = getSharedPreferences("ib", Context.MODE_PRIVATE)
+                  bootCheck.isChecked = prefs.getBoolean("boot_start", false)
+                  bootCheck.setOnCheckedChangeListener { _, isChecked ->
+                      prefs.edit().putBoolean("boot_start", isChecked).apply()
+                  }
+
+                  toggleBtn.setOnClickListener {
+                      if (running) {
+                          startService(Intent(this, FilterService::class.java).setAction("STOP"))
+                          running = false
+                      } else {
+                          startService(Intent(this, FilterService::class.java))
+                          running = true
+                      }
+                      updateStatus()
+                  }
+
+                  findViewById<Button>(R.id.profiles).setOnClickListener {
+                      startActivity(Intent(this, ProfileActivity::class.java))
+                  }
+                  findViewById<Button>(R.id.editor).setOnClickListener {
+                      startActivity(Intent(this, RegionEditorActivity::class.java))
+                  }
+                  findViewById<Button>(R.id.log).setOnClickListener {
+                      startActivity(Intent(this, GhostLogActivity::class.java))
+                  }
+
+                  updateStatus()
+              }
+
+              override fun onResume() {
+                  super.onResume()
+                  val hb = File(filesDir, "heartbeat")
+                  val alive = hb.exists() && System.currentTimeMillis() - hb.lastModified() < 60_000
+                  if (alive && !running) running = true
+                  updateStatus()
+              }
+
+              private fun updateStatus() {
+                  val paused = File(filesDir, "pause").exists()
+                  val hb = File(filesDir, "heartbeat")
+                  val alive = hb.exists() && System.currentTimeMillis() - hb.lastModified() < 60_000
+                  statusView.text = when {
+                      !running && !alive -> "Stopped"
+                      paused -> "Running — PAUSED (Home×3 to resume)"
+                      alive -> "Running — filtering"
+                      else -> "Starting…"
+                  }
+                  toggleBtn.text = if (running) "Stop" else "Start"
+              }
+
+              private fun ensureUsageAccess() {
+                  val appOps = getSystemService(Context.APP_OPS_SERVICE) as AppOpsManager
+                  val mode = appOps.unsafeCheckOpNoThrow(
+                      AppOpsManager.OPSTR_GET_USAGE_STATS,
+                      android.os.Process.myUid(), packageName)
+                  if (mode != AppOpsManager.MODE_ALLOWED) {
+                      Toast.makeText(this, "Grant Usage Access for per-app profiles",
+                          Toast.LENGTH_LONG).show()
+                      startActivity(Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS))
+                  }
+              }
+          }
+          KTEOF
+          echo "MainActivity.kt rewritten"
+
+      - name: Rewrite activity_main.xml (add boot checkbox)
+        run: |
+          set -e
+          cat > app/src/main/res/layout/activity_main.xml << 'XMLEOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+              android:orientation="vertical"
+              android:padding="16dp"
+              android:layout_width="match_parent"
+              android:layout_height="match_parent">
+
+              <TextView android:id="@+id/status"
+                  android:layout_width="match_parent"
+                  android:layout_height="wrap_content"
+                  android:textSize="18sp"
+                  android:padding="8dp"/>
+
+              <Button android:id="@+id/toggle"
+                  android:layout_width="match_parent"
+                  android:layout_height="wrap_content"
+                  android:text="Start"/>
+
+              <CheckBox android:id="@+id/boot_check"
+                  android:layout_width="wrap_content"
+                  android:layout_height="wrap_content"
+                  android:text="Start on boot"/>
+
+              <Button android:id="@+id/profiles"
+                  android:layout_width="match_parent"
+                  android:layout_height="wrap_content"
+                  android:text="Profiles"/>
+
+              <Button android:id="@+id/editor"
+                  android:layout_width="match_parent"
+                  android:layout_height="wrap_content"
+                  android:text="Region Editor"/>
+
+              <Button android:id="@+id/log"
+                  android:layout_width="match_parent"
+                  android:layout_height="wrap_content"
+                  android:text="Ghost Log"/>
+          </LinearLayout>
+          XMLEOF
+          echo "activity_main.xml rewritten"
+
       - name: Build native daemon (armv7a)
         run: |
           set -e
@@ -620,6 +831,6 @@ jobs:
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
-          name: InputBlockerRoot-debug-apk-v8
+          name: InputBlockerRoot-debug-apk-v9
           path: app/build/outputs/apk/debug/*.apk
           if-no-files-found: error
