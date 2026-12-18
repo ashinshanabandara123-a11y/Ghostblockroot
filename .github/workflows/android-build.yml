@@ -1,4 +1,4 @@
-name: Build APK
+name: Build Ghostblock
 
 on:
   workflow_dispatch:
@@ -45,7 +45,7 @@ jobs:
         with:
           gradle-version: '8.1'
 
-      - name: Install NDK r25 (for armv7a clang++)
+      - name: Install NDK r25
         run: |
           set -e
           "$CT_DIR/bin/sdkmanager" "ndk;25.2.9519653" > /dev/null
@@ -99,6 +99,8 @@ jobs:
 
               <application
                   android:allowBackup="false"
+                  android:icon="@mipmap/ic_launcher"
+                  android:roundIcon="@mipmap/ic_launcher"
                   android:label="@string/app_name"
                   android:theme="@style/Theme.IB">
 
@@ -132,9 +134,12 @@ jobs:
           XMLEOF
           echo "manifest rewritten"
 
-      - name: Patch Gradle JVM target
+      - name: Patch Gradle config (minSdk 26 + JVM 17 + version)
         run: |
           set -e
+          sed -i 's/minSdk = [0-9]*/minSdk = 26/' app/build.gradle.kts
+          sed -i 's/versionCode = [0-9]*/versionCode = 17/' app/build.gradle.kts
+          sed -i 's/versionName = "[^"]*"/versionName = "3.0"/' app/build.gradle.kts
           cat >> app/build.gradle.kts <<'EOF'
           android {
               compileOptions {
@@ -146,7 +151,7 @@ jobs:
               }
           }
           EOF
-          tail -25 app/build.gradle.kts
+          grep -E 'minSdk|version(Code|Name)' app/build.gradle.kts
 
       - name: Patch Profile.regions val -> var
         run: |
@@ -155,14 +160,7 @@ jobs:
             app/src/main/java/com/inputblocker/root/Config.kt
           grep -n 'var regions' app/src/main/java/com/inputblocker/root/Config.kt || true
 
-      - name: Patch version bump (2.5 / code 16)
-        run: |
-          set -e
-          sed -i 's/versionCode = [0-9]*/versionCode = 16/' app/build.gradle.kts
-          sed -i 's/versionName = "[^"]*"/versionName = "2.5"/' app/build.gradle.kts
-          grep -E 'version(Code|Name)' app/build.gradle.kts
-
-      - name: Rewrite devices.hpp (254 keybit)
+      - name: Rewrite devices.hpp (254 keybit + full props)
         run: |
           set -e
           cat > app/src/main/cpp/devices.hpp << 'CPPEOF'
@@ -324,7 +322,7 @@ jobs:
           CPPEOF
           grep -n 'UI_SET_KEYBIT, 254' app/src/main/cpp/devices.hpp || { echo "device patch failed"; exit 1; }
 
-      - name: Rewrite filter.hpp (254 -> APP_SWITCH translation)
+      - name: Rewrite filter.hpp (no translation — rely on .kl)
         run: |
           set -e
           cat > app/src/main/cpp/filter.hpp << 'CPPEOF'
@@ -395,10 +393,7 @@ jobs:
                       if (ev.type == EV_SYN && ev.code == SYN_MT_REPORT) continue;
 
                       if (ev.type == EV_KEY) {
-                          struct input_event out = ev;
-                          if (out.code == KEY_MENU) out.code = KEY_APP_SWITCH;
-                          if (out.code == 254) out.code = KEY_APP_SWITCH;
-                          write(ufd, &out, sizeof(out));
+                          write(ufd, &ev, sizeof(ev));
 
                           if (ev.code == KEY_HOME || ev.code == KEY_HOMEPAGE) {
                               if (ev.value == 1) {
@@ -578,9 +573,9 @@ jobs:
               }
           };
           CPPEOF
-          grep -n 'out.code == 254' app/src/main/cpp/filter.hpp || { echo "254 translation failed"; exit 1; }
+          grep -n 'g_max_fingers' app/src/main/cpp/filter.hpp || { echo "filter patch failed"; exit 1; }
 
-      - name: Rewrite main.cpp
+      - name: Rewrite main.cpp (auto keylayout per device)
         run: |
           set -e
           cat > app/src/main/cpp/main.cpp << 'CPPEOF'
@@ -596,9 +591,11 @@ jobs:
           static std::atomic<bool> g_running{true};
           static void sig_handler(int) { g_running.store(false); }
 
-          static const char* EDITING_FILE = "/data/data/com.inputblocker.root/files/editing";
-          static const char* APP_BINARY = "/data/data/com.inputblocker.root/files/inputblockerd";
-          static const char* GLOBALS_FILE = "/data/data/com.inputblocker.root/files/globals.conf";
+          static const char* EDITING_FILE = "/data/data/com.ghostblock.app/files/editing";
+          static const char* APP_BINARY = "/data/data/com.ghostblock.app/files/inputblockerd";
+          static const char* GLOBALS_FILE = "/data/data/com.ghostblock.app/files/globals.conf";
+          static const char* ASSET_KL = "/data/data/com.ghostblock.app/files/InputBlocker_Virtual_Touch.kl";
+          static const char* OUT_KL = "/data/system/devices/keylayout/InputBlocker_Virtual_Touch.kl";
 
           static int64_t file_mtime(const std::string& p) {
               struct stat st;
@@ -615,6 +612,67 @@ jobs:
                   mf = imf; mp = fmp; md = imd;
               }
               fclose(f);
+          }
+
+          static void install_keylayout(int phys_fd) {
+              char name[80] = {0};
+              if (ioctl(phys_fd, EVIOCGNAME(sizeof(name)), name) < 0) return;
+              if (name[0] == 0) return;
+
+              std::string safe;
+              for (int i = 0; i < 79 && name[i]; i++) {
+                  char c = name[i];
+                  if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                      (c >= '0' && c <= '9') || c == '_' || c == '-')
+                      safe += c;
+                  else
+                      safe += '_';
+              }
+
+              const char* dirs[] = {
+                  "/vendor/usr/keylayout/",
+                  "/system/usr/keylayout/",
+                  "/odm/usr/keylayout/",
+                  "/product/usr/keylayout/"
+              };
+
+              std::string content;
+              for (auto d : dirs) {
+                  std::string path = std::string(d) + safe + ".kl";
+                  FILE* f = fopen(path.c_str(), "r");
+                  if (f) {
+                      char buf[8192];
+                      size_t n;
+                      while ((n = fread(buf, 1, sizeof(buf), f)) > 0)
+                          content.append(buf, n);
+                      fclose(f);
+                      if (!content.empty()) break;
+                  }
+              }
+
+              if (content.empty()) {
+                  FILE* f = fopen(ASSET_KL, "r");
+                  if (f) {
+                      char buf[8192]; size_t n;
+                      while ((n = fread(buf, 1, sizeof(buf), f)) > 0)
+                          content.append(buf, n);
+                      fclose(f);
+                  }
+              }
+
+              if (content.empty()) return;
+
+              mkdir("/data/system", 0755);
+              mkdir("/data/system/devices", 0755);
+              mkdir("/data/system/devices/keylayout", 0755);
+
+              FILE* out = fopen(OUT_KL, "w");
+              if (out) {
+                  fwrite(content.data(), 1, content.size(), out);
+                  fclose(out);
+                  chmod(OUT_KL, 0644);
+                  fprintf(stderr, "keylayout installed (%zu bytes)\n", content.size());
+              }
           }
 
           int main(int argc, char** argv) {
@@ -640,6 +698,8 @@ jobs:
 
               DeviceInfo touch = find_touchscreen();
               if (touch.fd < 0) { fprintf(stderr, "no touchscreen\n"); return 3; }
+
+              install_keylayout(touch.fd);
 
               if (!dims_path.empty()) {
                   FILE* f = fopen(dims_path.c_str(), "w");
@@ -732,7 +792,7 @@ jobs:
               return 0;
           }
           CPPEOF
-          grep -n 'em_thread.joinable' app/src/main/cpp/main.cpp || { echo "main patch failed"; exit 1; }
+          grep -n 'install_keylayout' app/src/main/cpp/main.cpp || { echo "main patch failed"; exit 1; }
 
       - name: Add GlobalsManager.kt
         run: |
@@ -771,26 +831,38 @@ jobs:
               }
           }
           KTEOF
-          grep -n 'coerceIn(0, 4)' app/src/main/java/com/inputblocker/root/GlobalsManager.kt || { echo "globals patch failed"; exit 1; }
+          echo "GlobalsManager added"
 
-      - name: Rewrite DaemonInstaller.kt (with keylayout copy)
+      - name: Rewrite DaemonInstaller.kt (multi-ABI + KL asset)
         run: |
           set -e
           cat > app/src/main/java/com/inputblocker/root/DaemonInstaller.kt << 'KTEOF'
           package com.inputblocker.root
 
           import android.content.Context
+          import android.os.Build
           import java.io.File
 
           object DaemonInstaller {
               const val DAEMON_NAME = "inputblockerd"
               const val KL_NAME = "InputBlocker_Virtual_Touch.kl"
 
+              fun pickAsset(): String {
+                  val abis = Build.SUPPORTED_ABIS
+                  return when {
+                      abis.any { it.startsWith("arm64") } -> "inputblockerd-arm64"
+                      abis.any { it.startsWith("armeabi") } -> "inputblockerd-armv7"
+                      else -> "inputblockerd-armv7"
+                  }
+              }
+
               fun install(ctx: Context): File {
+                  val asset = pickAsset()
                   val dest = File(ctx.filesDir, DAEMON_NAME)
                   val marker = File(ctx.filesDir, ".installed")
-                  if (!dest.exists() || dest.length() == 0L) {
-                      ctx.assets.open("inputblockerd-armv7").use { ins ->
+                  val prev = if (marker.exists()) marker.readText().trim() else ""
+                  if (!dest.exists() || dest.length() == 0L || prev != asset) {
+                      ctx.assets.open(asset).use { ins ->
                           dest.outputStream().use { ins.copyTo(it) }
                       }
                       marker.delete()
@@ -798,7 +870,7 @@ jobs:
                   dest.setExecutable(true, false)
                   if (!marker.exists()) {
                       runSu("chmod 755 ${dest.absolutePath}")
-                      marker.writeText("1")
+                      marker.writeText(asset)
                   }
 
                   try {
@@ -808,9 +880,6 @@ jobs:
                               klLocal.outputStream().use { ins.copyTo(it) }
                           }
                       }
-                      runSu("mkdir -p /data/system/devices/keylayout")
-                      runSu("cp ${klLocal.absolutePath} /data/system/devices/keylayout/$KL_NAME")
-                      runSu("chmod 644 /data/system/devices/keylayout/$KL_NAME")
                   } catch (_: Throwable) { }
 
                   return dest
@@ -843,7 +912,7 @@ jobs:
               }
           }
           KTEOF
-          grep -n 'KL_NAME' app/src/main/java/com/inputblocker/root/DaemonInstaller.kt || { echo "installer patch failed"; exit 1; }
+          grep -n 'pickAsset' app/src/main/java/com/inputblocker/root/DaemonInstaller.kt || { echo "installer patch failed"; exit 1; }
 
       - name: Rewrite FilterService.kt
         run: |
@@ -925,7 +994,7 @@ jobs:
               private fun createChannel() {
                   if (Build.VERSION.SDK_INT >= 26) {
                       val ch = NotificationChannel(
-                          "ib", "InputBlocker", NotificationManager.IMPORTANCE_LOW)
+                          "ib", "Ghostblock", NotificationManager.IMPORTANCE_LOW)
                       (getSystemService(NOTIFICATION_SERVICE) as NotificationManager)
                           .createNotificationChannel(ch)
                   }
@@ -933,16 +1002,16 @@ jobs:
 
               private fun notification(text: String): Notification =
                   NotificationCompat.Builder(this, "ib")
-                      .setContentTitle("InputBlocker")
+                      .setContentTitle("Ghostblock")
                       .setContentText(text)
                       .setSmallIcon(android.R.drawable.ic_lock_idle_lock)
                       .setOngoing(true)
                       .build()
           }
           KTEOF
-          grep -n 'isRunning' app/src/main/java/com/inputblocker/root/FilterService.kt || { echo "service patch failed"; exit 1; }
+          echo "FilterService rewritten"
 
-      - name: Patch region editor layout
+      - name: Patch region editor layout (keep v18 structure)
         run: |
           set -e
           cat > app/src/main/res/layout/activity_region_editor.xml << 'XMLEOF'
@@ -1153,7 +1222,7 @@ jobs:
               }
           }
           KTEOF
-          echo "RegionEditorActivity.kt rewritten"
+          echo "RegionEditorActivity rewritten"
 
       - name: Rewrite RegionEditorView.kt
         run: |
@@ -1387,7 +1456,7 @@ jobs:
               }
           }
           KTEOF
-          echo "RegionEditorView.kt rewritten"
+          echo "RegionEditorView rewritten"
 
       - name: Rewrite BootReceiver.kt
         run: |
@@ -1413,7 +1482,7 @@ jobs:
                       val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
                       if (Build.VERSION.SDK_INT >= 26) {
                           nm.createNotificationChannel(
-                              NotificationChannel("ib_boot", "InputBlocker boot", NotificationManager.IMPORTANCE_DEFAULT)
+                              NotificationChannel("ib_boot", "Ghostblock boot", NotificationManager.IMPORTANCE_DEFAULT)
                           )
                       }
 
@@ -1424,7 +1493,7 @@ jobs:
                       )
 
                       val n = NotificationCompat.Builder(context, "ib_boot")
-                          .setContentTitle("InputBlocker")
+                          .setContentTitle("Ghostblock")
                           .setContentText("Tap to open and start filtering")
                           .setSmallIcon(android.R.drawable.ic_lock_idle_lock)
                           .setContentIntent(pi)
@@ -1437,9 +1506,9 @@ jobs:
               }
           }
           KTEOF
-          grep -n 'Tap to open' app/src/main/java/com/inputblocker/root/BootReceiver.kt || { echo "boot patch failed"; exit 1; }
+          echo "BootReceiver rewritten"
 
-      - name: Rewrite MainActivity.kt
+      - name: Rewrite MainActivity.kt (API 26+ guard)
         run: |
           set -e
           cat > app/src/main/java/com/inputblocker/root/MainActivity.kt << 'KTEOF'
@@ -1597,9 +1666,16 @@ jobs:
 
               private fun ensureUsageAccess() {
                   val appOps = getSystemService(Context.APP_OPS_SERVICE) as AppOpsManager
-                  val mode = appOps.unsafeCheckOpNoThrow(
-                      AppOpsManager.OPSTR_GET_USAGE_STATS,
-                      android.os.Process.myUid(), packageName)
+                  @Suppress("DEPRECATION")
+                  val mode = if (Build.VERSION.SDK_INT >= 29) {
+                      appOps.unsafeCheckOpNoThrow(
+                          AppOpsManager.OPSTR_GET_USAGE_STATS,
+                          android.os.Process.myUid(), packageName)
+                  } else {
+                      appOps.checkOpNoThrow(
+                          AppOpsManager.OPSTR_GET_USAGE_STATS,
+                          android.os.Process.myUid(), packageName)
+                  }
                   if (mode != AppOpsManager.MODE_ALLOWED) {
                       Toast.makeText(this, "Grant Usage Access for per-app profiles",
                           Toast.LENGTH_LONG).show()
@@ -1608,7 +1684,7 @@ jobs:
               }
           }
           KTEOF
-          grep -n 'mfGroup' app/src/main/java/com/inputblocker/root/MainActivity.kt || { echo "main patch failed"; exit 1; }
+          echo "MainActivity rewritten"
 
       - name: Rewrite activity_main.xml
         run: |
@@ -1760,30 +1836,171 @@ jobs:
               </LinearLayout>
           </ScrollView>
           XMLEOF
-          echo "activity_main.xml rewritten"
+          echo "activity_main rewritten"
 
-      - name: Add custom keylayout for virtual device (recent key fix)
+      - name: Add fallback .kl asset
         run: |
           set -e
           mkdir -p app/src/main/assets
           cat > app/src/main/assets/InputBlocker_Virtual_Touch.kl << 'KLEOF'
           key 158 BACK
           key 172 HOME
+          key 102 HOME
           key 254 APP_SWITCH
           key 139 APP_SWITCH
           key 580 APP_SWITCH
+          key 127 MENU
+          key 116 POWER
+          key 115 VOLUME_UP
+          key 114 VOLUME_DOWN
           KLEOF
-          echo "keylayout added"
-          cat app/src/main/assets/InputBlocker_Virtual_Touch.kl
+          echo "fallback KL asset added"
 
-      - name: Build native daemon (armv7a)
+      - name: Rewrite build_daemon.sh (multi-ABI)
         run: |
           set -e
+          cat > build_daemon.sh << 'BASHEOF'
+          #!/usr/bin/env bash
+          set -euo pipefail
+          NDK="${ANDROID_NDK_HOME:-${ANDROID_NDK:-}}"
+          if [[ -z "$NDK" ]]; then
+            echo "ERROR: ANDROID_NDK_HOME not set"; exit 1
+          fi
+          TC="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          mkdir -p app/src/main/assets
+          for spec in "armv7a-linux-androideabi26-clang++ inputblockerd-armv7" \
+                      "aarch64-linux-android26-clang++ inputblockerd-arm64"; do
+            set -- $spec
+            cc=$1
+            out=$2
+            echo "Compiling $out with $cc"
+            "$TC/$cc" -std=c++17 -O2 -static-libstdc++ -static-libgcc \
+              app/src/main/cpp/main.cpp -llog \
+              -o "app/src/main/assets/$out"
+            ls -lh "app/src/main/assets/$out"
+          done
+          BASHEOF
           chmod +x build_daemon.sh
+          echo "build_daemon.sh rewritten"
+
+      - name: Rename package to com.ghostblock.app
+        run: |
+          set -e
+          mkdir -p app/src/main/java/com/ghostblock
+          mv app/src/main/java/com/inputblocker/root app/src/main/java/com/ghostblock/app
+          rm -rf app/src/main/java/com/inputblocker
+
+          find app/src/main -type f \( -name '*.kt' -o -name '*.xml' -o -name '*.cpp' -o -name '*.hpp' \) \
+            -exec sed -i 's/com\.inputblocker\.root/com.ghostblock.app/g' {} +
+
+          sed -i 's/namespace = "com.inputblocker.root"/namespace = "com.ghostblock.app"/' app/build.gradle.kts
+          sed -i 's/applicationId = "com.inputblocker.root"/applicationId = "com.ghostblock.app"/' app/build.gradle.kts
+
+          cat > app/src/main/res/values/strings.xml << 'EOF'
+          <resources>
+              <string name="app_name">Ghostblock</string>
+          </resources>
+          EOF
+
+          echo "renamed. verifying:"
+          grep -r 'inputblocker' app/src/main/ | head -5 || echo "no old refs"
+          grep -n 'namespace\|applicationId' app/build.gradle.kts
+
+      - name: Process app icon
+        run: |
+          set -e
+          if [ ! -f icon.png ]; then
+            echo "::error::Upload your icon as icon.png at repo root"
+            exit 1
+          fi
+          echo "icon.png found:"
+          file icon.png
+          for spec in "mdpi 48" "hdpi 72" "xhdpi 96" "xxhdpi 144" "xxxhdpi 192"; do
+            set -- $spec
+            density=$1; size=$2
+            mkdir -p "app/src/main/res/mipmap-$density"
+            convert icon.png -resize "${size}x${size}^" -gravity center -extent ${size}x${size} \
+              "app/src/main/res/mipmap-$density/ic_launcher.png"
+          done
+          ls -la app/src/main/res/mipmap-*/ic_launcher.png
+
+      - name: Add open source files
+        run: |
+          set -e
+          cat > LICENSE << 'EOF'
+          MIT License
+
+          Copyright (c) 2026 Ghostblock contributors
+
+          Permission is hereby granted, free of charge, to any person obtaining a copy
+          of this software and associated documentation files (the "Software"), to deal
+          in the Software without restriction, including without limitation the rights
+          to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+          copies of the Software, and to permit persons to whom the Software is
+          furnished to do so, subject to the following conditions:
+
+          The above copyright notice and this permission notice shall be included in all
+          copies or substantial portions of the Software.
+
+          THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+          IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+          FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+          AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+          LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+          OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+          SOFTWARE.
+          EOF
+
+          cat > .gitignore << 'EOF'
+          .gradle/
+          build/
+          local.properties
+          *.iml
+          .idea/
+          .DS_Store
+          EOF
+
+          cat > README.md << 'EOF'
+          # Ghostblock
+
+          Root app that blocks phantom ("ghost") touchscreen taps on Android.
+          Architecture: evdev grab + uinput virtual touchscreen — no Xposed, no boot hooks.
+
+          ## Features
+          - evdev grab + uinput virtual touch device (no LSPosed)
+          - per-region pressure + duration filtering
+          - whole-screen max-fingers limit (Off / 1 / 2 / 3 / 4)
+          - whole-screen global pressure + duration filter
+          - per-app profiles, DBSCAN auto-tighten, adaptive optimizer
+          - home-button ×3 emergency pause
+          - rotation-safe regions (native panel coordinates)
+          - auto per-device keylayout (physical .kl copied to virtual)
+          - multi-ABI: armeabi-v7a + arm64-v8a
+          - Android 8.0+ (API 26+)
+
+          ## Install
+          1. Reboot (kills any stale daemon from other apps)
+          2. Install `app-debug.apk`
+          3. Open → grant Usage Access → Start → grant root
+          4. Profiles → default → draw region over ghost area
+          5. Global P slider default 0.10 → adjust as needed
+          6. Save
+
+          ## Credits
+          Inspired by Laviesss's InputBlocker Magisk/LSPosed module.
+          Ghostblock reimplements the core filtering logic as a root app.
+          EOF
+
+          echo "open source files added"
+
+      - name: Build native daemons (armv7 + arm64)
+        run: |
+          set -e
           bash build_daemon.sh
           ls -lh app/src/main/assets/
-          test -s app/src/main/assets/inputblockerd-armv7 || { echo "daemon binary empty"; exit 1; }
-          test -s app/src/main/assets/InputBlocker_Virtual_Touch.kl || { echo "keylayout empty"; exit 1; }
+          test -s app/src/main/assets/inputblockerd-armv7 || { echo "armv7 daemon empty"; exit 1; }
+          test -s app/src/main/assets/inputblockerd-arm64 || { echo "arm64 daemon empty"; exit 1; }
+          test -s app/src/main/assets/InputBlocker_Virtual_Touch.kl || { echo "KL empty"; exit 1; }
 
       - name: Build APK
         run: gradle assembleDebug --no-daemon --stacktrace
@@ -1791,6 +2008,6 @@ jobs:
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
-          name: InputBlockerRoot-debug-apk-v18
+          name: Ghostblock-debug-apk-v1
           path: app/build/outputs/apk/debug/*.apk
           if-no-files-found: error
