@@ -322,7 +322,7 @@ jobs:
           CPPEOF
           grep -n 'UI_SET_KEYBIT, 254' app/src/main/cpp/devices.hpp || { echo "device patch failed"; exit 1; }
 
-      - name: Rewrite filter.hpp (no translation — rely on .kl)
+      - name: Rewrite filter.hpp
         run: |
           set -e
           cat > app/src/main/cpp/filter.hpp << 'CPPEOF'
@@ -1011,7 +1011,7 @@ jobs:
           KTEOF
           echo "FilterService rewritten"
 
-      - name: Patch region editor layout (keep v18 structure)
+      - name: Patch region editor layout
         run: |
           set -e
           cat > app/src/main/res/layout/activity_region_editor.xml << 'XMLEOF'
@@ -1915,6 +1915,13 @@ jobs:
           fi
           echo "icon.png found:"
           file icon.png
+
+          if ! command -v convert >/dev/null 2>&1; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq imagemagick >/dev/null
+          fi
+          convert --version | head -1
+
           for spec in "mdpi 48" "hdpi 72" "xhdpi 96" "xxhdpi 144" "xxxhdpi 192"; do
             set -- $spec
             density=$1; size=$2
