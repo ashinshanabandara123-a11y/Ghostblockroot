@@ -155,14 +155,14 @@ jobs:
             app/src/main/java/com/inputblocker/root/Config.kt
           grep -n 'var regions' app/src/main/java/com/inputblocker/root/Config.kt || true
 
-      - name: Patch version bump (2.0 / code 11)
+      - name: Patch version bump (2.1 / code 12)
         run: |
           set -e
-          sed -i 's/versionCode = [0-9]*/versionCode = 11/' app/build.gradle.kts
-          sed -i 's/versionName = "[^"]*"/versionName = "2.0"/' app/build.gradle.kts
+          sed -i 's/versionCode = [0-9]*/versionCode = 12/' app/build.gradle.kts
+          sed -i 's/versionName = "[^"]*"/versionName = "2.1"/' app/build.gradle.kts
           grep -E 'version(Code|Name)' app/build.gradle.kts
 
-      - name: Rewrite devices.hpp (keybit[32] for recent key + INPUT_PROP_DIRECT)
+      - name: Rewrite devices.hpp (INPUT_PROP_DIRECT + explicit APP_SWITCH keybit)
         run: |
           set -e
           cat > app/src/main/cpp/devices.hpp << 'CPPEOF'
@@ -183,6 +183,9 @@ jobs:
           #endif
           #ifndef KEY_HOME
           #define KEY_HOME 102
+          #endif
+          #ifndef KEY_APP_SWITCH
+          #define KEY_APP_SWITCH 580
           #endif
 
           struct DeviceInfo {
@@ -287,8 +290,17 @@ jobs:
                   if (!has_bit(keybit, i)) continue;
                   ioctl(fd, UI_SET_KEYBIT, i);
               }
+
               ioctl(fd, UI_SET_KEYBIT, BTN_TOUCH);
               ioctl(fd, UI_SET_KEYBIT, BTN_TOOL_FINGER);
+              ioctl(fd, UI_SET_KEYBIT, KEY_BACK);
+              ioctl(fd, UI_SET_KEYBIT, KEY_MENU);
+              ioctl(fd, UI_SET_KEYBIT, KEY_HOME);
+              ioctl(fd, UI_SET_KEYBIT, KEY_HOMEPAGE);
+              ioctl(fd, UI_SET_KEYBIT, KEY_APP_SWITCH);
+              ioctl(fd, UI_SET_KEYBIT, KEY_POWER);
+              ioctl(fd, UI_SET_KEYBIT, KEY_VOLUMEUP);
+              ioctl(fd, UI_SET_KEYBIT, KEY_VOLUMEDOWN);
 
               struct uinput_user_dev uidev = {};
               snprintf(uidev.name, UINPUT_MAX_NAME_SIZE, "InputBlocker Virtual Touch");
@@ -309,9 +321,9 @@ jobs:
               return fd;
           }
           CPPEOF
-          grep -n 'keybit\[32\]' app/src/main/cpp/devices.hpp || { echo "keybit fix failed"; exit 1; }
+          grep -n 'UI_SET_KEYBIT, KEY_APP_SWITCH' app/src/main/cpp/devices.hpp || { echo "app_switch keybit failed"; exit 1; }
 
-      - name: Rewrite filter.hpp (EV_KEY passthrough)
+      - name: Rewrite filter.hpp (KEY_MENU -> KEY_APP_SWITCH translation)
         run: |
           set -e
           cat > app/src/main/cpp/filter.hpp << 'CPPEOF'
@@ -365,7 +377,9 @@ jobs:
                       if (ev.type == EV_SYN && ev.code == SYN_MT_REPORT) continue;
 
                       if (ev.type == EV_KEY) {
-                          write(ufd, &ev, sizeof(ev));
+                          struct input_event out = ev;
+                          if (out.code == KEY_MENU) out.code = KEY_APP_SWITCH;
+                          write(ufd, &out, sizeof(out));
                           continue;
                       }
 
@@ -489,7 +503,7 @@ jobs:
               }
           };
           CPPEOF
-          grep -n 'write(ufd, &ev' app/src/main/cpp/filter.hpp || { echo "filter patch failed"; exit 1; }
+          grep -n 'KEY_APP_SWITCH' app/src/main/cpp/filter.hpp || { echo "translation patch failed"; exit 1; }
 
       - name: Rewrite main.cpp (editing-file pause + lifecycle check)
         run: |
@@ -872,7 +886,7 @@ jobs:
           XMLEOF
           echo "layout replaced"
 
-      - name: Rewrite RegionEditorActivity.kt (editing pause + FLAG_FULLSCREEN)
+      - name: Rewrite RegionEditorActivity.kt
         run: |
           set -e
           cat > app/src/main/java/com/inputblocker/root/RegionEditorActivity.kt << 'KTEOF'
@@ -984,9 +998,9 @@ jobs:
               }
           }
           KTEOF
-          grep -c 'editing' app/src/main/java/com/inputblocker/root/RegionEditorActivity.kt || { echo "editing pause patch failed"; exit 1; }
+          echo "RegionEditorActivity.kt rewritten"
 
-      - name: Rewrite RegionEditorView.kt (drag clamp + resize + thresholds)
+      - name: Rewrite RegionEditorView.kt
         run: |
           set -e
           cat > app/src/main/java/com/inputblocker/root/RegionEditorView.kt << 'KTEOF'
@@ -1270,7 +1284,7 @@ jobs:
           KTEOF
           grep -n 'Tap to open' app/src/main/java/com/inputblocker/root/BootReceiver.kt || { echo "boot patch failed"; exit 1; }
 
-      - name: Rewrite MainActivity.kt (boot checkbox + heartbeat detection)
+      - name: Rewrite MainActivity.kt
         run: |
           set -e
           cat > app/src/main/java/com/inputblocker/root/MainActivity.kt << 'KTEOF'
@@ -1378,7 +1392,7 @@ jobs:
           KTEOF
           echo "MainActivity.kt rewritten"
 
-      - name: Rewrite activity_main.xml (boot checkbox label)
+      - name: Rewrite activity_main.xml
         run: |
           set -e
           cat > app/src/main/res/layout/activity_main.xml << 'XMLEOF'
@@ -1437,6 +1451,6 @@ jobs:
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
-          name: InputBlockerRoot-debug-apk-v13
+          name: InputBlockerRoot-debug-apk-v14
           path: app/build/outputs/apk/debug/*.apk
           if-no-files-found: error
