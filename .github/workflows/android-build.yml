@@ -155,14 +155,14 @@ jobs:
             app/src/main/java/com/inputblocker/root/Config.kt
           grep -n 'var regions' app/src/main/java/com/inputblocker/root/Config.kt || true
 
-      - name: Patch version bump (2.4 / code 15)
+      - name: Patch version bump (2.5 / code 16)
         run: |
           set -e
-          sed -i 's/versionCode = [0-9]*/versionCode = 15/' app/build.gradle.kts
-          sed -i 's/versionName = "[^"]*"/versionName = "2.4"/' app/build.gradle.kts
+          sed -i 's/versionCode = [0-9]*/versionCode = 16/' app/build.gradle.kts
+          sed -i 's/versionName = "[^"]*"/versionName = "2.5"/' app/build.gradle.kts
           grep -E 'version(Code|Name)' app/build.gradle.kts
 
-      - name: Rewrite devices.hpp
+      - name: Rewrite devices.hpp (254 keybit)
         run: |
           set -e
           cat > app/src/main/cpp/devices.hpp << 'CPPEOF'
@@ -298,6 +298,7 @@ jobs:
               ioctl(fd, UI_SET_KEYBIT, KEY_HOME);
               ioctl(fd, UI_SET_KEYBIT, KEY_HOMEPAGE);
               ioctl(fd, UI_SET_KEYBIT, KEY_APP_SWITCH);
+              ioctl(fd, UI_SET_KEYBIT, 254);
               ioctl(fd, UI_SET_KEYBIT, KEY_POWER);
               ioctl(fd, UI_SET_KEYBIT, KEY_VOLUMEUP);
               ioctl(fd, UI_SET_KEYBIT, KEY_VOLUMEDOWN);
@@ -321,9 +322,9 @@ jobs:
               return fd;
           }
           CPPEOF
-          grep -n 'UI_SET_KEYBIT, KEY_APP_SWITCH' app/src/main/cpp/devices.hpp || { echo "device patch failed"; exit 1; }
+          grep -n 'UI_SET_KEYBIT, 254' app/src/main/cpp/devices.hpp || { echo "device patch failed"; exit 1; }
 
-      - name: Rewrite filter.hpp
+      - name: Rewrite filter.hpp (254 -> APP_SWITCH translation)
         run: |
           set -e
           cat > app/src/main/cpp/filter.hpp << 'CPPEOF'
@@ -396,6 +397,7 @@ jobs:
                       if (ev.type == EV_KEY) {
                           struct input_event out = ev;
                           if (out.code == KEY_MENU) out.code = KEY_APP_SWITCH;
+                          if (out.code == 254) out.code = KEY_APP_SWITCH;
                           write(ufd, &out, sizeof(out));
 
                           if (ev.code == KEY_HOME || ev.code == KEY_HOMEPAGE) {
@@ -576,7 +578,7 @@ jobs:
               }
           };
           CPPEOF
-          grep -n 'toggle_pause' app/src/main/cpp/filter.hpp || { echo "filter patch failed"; exit 1; }
+          grep -n 'out.code == 254' app/src/main/cpp/filter.hpp || { echo "254 translation failed"; exit 1; }
 
       - name: Rewrite main.cpp
         run: |
@@ -732,7 +734,7 @@ jobs:
           CPPEOF
           grep -n 'em_thread.joinable' app/src/main/cpp/main.cpp || { echo "main patch failed"; exit 1; }
 
-      - name: Add GlobalsManager.kt (clamp 0..4)
+      - name: Add GlobalsManager.kt
         run: |
           set -e
           cat > app/src/main/java/com/inputblocker/root/GlobalsManager.kt << 'KTEOF'
@@ -769,9 +771,9 @@ jobs:
               }
           }
           KTEOF
-          grep -n 'coerceIn(0, 4)' app/src/main/java/com/inputblocker/root/GlobalsManager.kt || { echo "globals clamp failed"; exit 1; }
+          grep -n 'coerceIn(0, 4)' app/src/main/java/com/inputblocker/root/GlobalsManager.kt || { echo "globals patch failed"; exit 1; }
 
-      - name: Rewrite DaemonInstaller.kt
+      - name: Rewrite DaemonInstaller.kt (with keylayout copy)
         run: |
           set -e
           cat > app/src/main/java/com/inputblocker/root/DaemonInstaller.kt << 'KTEOF'
@@ -782,6 +784,7 @@ jobs:
 
           object DaemonInstaller {
               const val DAEMON_NAME = "inputblockerd"
+              const val KL_NAME = "InputBlocker_Virtual_Touch.kl"
 
               fun install(ctx: Context): File {
                   val dest = File(ctx.filesDir, DAEMON_NAME)
@@ -797,6 +800,19 @@ jobs:
                       runSu("chmod 755 ${dest.absolutePath}")
                       marker.writeText("1")
                   }
+
+                  try {
+                      val klLocal = File(ctx.filesDir, KL_NAME)
+                      if (!klLocal.exists() || klLocal.length() == 0L) {
+                          ctx.assets.open(KL_NAME).use { ins ->
+                              klLocal.outputStream().use { ins.copyTo(it) }
+                          }
+                      }
+                      runSu("mkdir -p /data/system/devices/keylayout")
+                      runSu("cp ${klLocal.absolutePath} /data/system/devices/keylayout/$KL_NAME")
+                      runSu("chmod 644 /data/system/devices/keylayout/$KL_NAME")
+                  } catch (_: Throwable) { }
+
                   return dest
               }
 
@@ -827,7 +843,7 @@ jobs:
               }
           }
           KTEOF
-          grep -n 'isRunning' app/src/main/java/com/inputblocker/root/DaemonInstaller.kt || { echo "installer patch failed"; exit 1; }
+          grep -n 'KL_NAME' app/src/main/java/com/inputblocker/root/DaemonInstaller.kt || { echo "installer patch failed"; exit 1; }
 
       - name: Rewrite FilterService.kt
         run: |
@@ -1423,7 +1439,7 @@ jobs:
           KTEOF
           grep -n 'Tap to open' app/src/main/java/com/inputblocker/root/BootReceiver.kt || { echo "boot patch failed"; exit 1; }
 
-      - name: Rewrite MainActivity.kt (RadioGroup max fingers)
+      - name: Rewrite MainActivity.kt
         run: |
           set -e
           cat > app/src/main/java/com/inputblocker/root/MainActivity.kt << 'KTEOF'
@@ -1594,7 +1610,7 @@ jobs:
           KTEOF
           grep -n 'mfGroup' app/src/main/java/com/inputblocker/root/MainActivity.kt || { echo "main patch failed"; exit 1; }
 
-      - name: Rewrite activity_main.xml (RadioGroup for max fingers)
+      - name: Rewrite activity_main.xml
         run: |
           set -e
           cat > app/src/main/res/layout/activity_main.xml << 'XMLEOF'
@@ -1746,6 +1762,20 @@ jobs:
           XMLEOF
           echo "activity_main.xml rewritten"
 
+      - name: Add custom keylayout for virtual device (recent key fix)
+        run: |
+          set -e
+          mkdir -p app/src/main/assets
+          cat > app/src/main/assets/InputBlocker_Virtual_Touch.kl << 'KLEOF'
+          key 158 BACK
+          key 172 HOME
+          key 254 APP_SWITCH
+          key 139 APP_SWITCH
+          key 580 APP_SWITCH
+          KLEOF
+          echo "keylayout added"
+          cat app/src/main/assets/InputBlocker_Virtual_Touch.kl
+
       - name: Build native daemon (armv7a)
         run: |
           set -e
@@ -1753,6 +1783,7 @@ jobs:
           bash build_daemon.sh
           ls -lh app/src/main/assets/
           test -s app/src/main/assets/inputblockerd-armv7 || { echo "daemon binary empty"; exit 1; }
+          test -s app/src/main/assets/InputBlocker_Virtual_Touch.kl || { echo "keylayout empty"; exit 1; }
 
       - name: Build APK
         run: gradle assembleDebug --no-daemon --stacktrace
@@ -1760,6 +1791,6 @@ jobs:
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
-          name: InputBlockerRoot-debug-apk-v17
+          name: InputBlockerRoot-debug-apk-v18
           path: app/build/outputs/apk/debug/*.apk
           if-no-files-found: error
