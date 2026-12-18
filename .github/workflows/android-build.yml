@@ -155,14 +155,14 @@ jobs:
             app/src/main/java/com/inputblocker/root/Config.kt
           grep -n 'var regions' app/src/main/java/com/inputblocker/root/Config.kt || true
 
-      - name: Patch version bump (1.8 / code 9)
+      - name: Patch version bump (2.0 / code 11)
         run: |
           set -e
-          sed -i 's/versionCode = [0-9]*/versionCode = 9/' app/build.gradle.kts
-          sed -i 's/versionName = "[^"]*"/versionName = "1.8"/' app/build.gradle.kts
+          sed -i 's/versionCode = [0-9]*/versionCode = 11/' app/build.gradle.kts
+          sed -i 's/versionName = "[^"]*"/versionName = "2.0"/' app/build.gradle.kts
           grep -E 'version(Code|Name)' app/build.gradle.kts
 
-      - name: Rewrite devices.hpp (INPUT_PROP_DIRECT + KEY capability copy)
+      - name: Rewrite devices.hpp (keybit[32] for recent key + INPUT_PROP_DIRECT)
         run: |
           set -e
           cat > app/src/main/cpp/devices.hpp << 'CPPEOF'
@@ -213,7 +213,7 @@ jobs:
                   if (fd < 0) continue;
                   unsigned long evbit[8] = {0};
                   unsigned long absbit[8] = {0};
-                  unsigned long keybit[8] = {0};
+                  unsigned long keybit[32] = {0};
                   ioctl(fd, EVIOCGBIT(0, sizeof(evbit)), evbit);
                   ioctl(fd, EVIOCGBIT(EV_ABS, sizeof(absbit)), absbit);
                   ioctl(fd, EVIOCGBIT(EV_KEY, sizeof(keybit)), keybit);
@@ -251,7 +251,7 @@ jobs:
                   std::string path = std::string("/dev/input/") + entry->d_name;
                   int fd = open(path.c_str(), O_RDONLY | O_NONBLOCK);
                   if (fd < 0) continue;
-                  unsigned long keybit[8] = {0};
+                  unsigned long keybit[32] = {0};
                   ioctl(fd, EVIOCGBIT(EV_KEY, sizeof(keybit)), keybit);
                   if (has_bit(keybit, KEY_HOMEPAGE) || has_bit(keybit, KEY_HOME)) {
                       info.path = path;
@@ -281,7 +281,7 @@ jobs:
                   ioctl(fd, UI_SET_ABSBIT, i);
               }
 
-              unsigned long keybit[8] = {0};
+              unsigned long keybit[32] = {0};
               ioctl(phys_fd, EVIOCGBIT(EV_KEY, sizeof(keybit)), keybit);
               for (int i = 0; i < KEY_MAX; i++) {
                   if (!has_bit(keybit, i)) continue;
@@ -309,8 +309,7 @@ jobs:
               return fd;
           }
           CPPEOF
-          grep -n 'INPUT_PROP_DIRECT' app/src/main/cpp/devices.hpp || { echo "device patch failed"; exit 1; }
-          grep -n 'UI_SET_KEYBIT' app/src/main/cpp/devices.hpp || { echo "key copy failed"; exit 1; }
+          grep -n 'keybit\[32\]' app/src/main/cpp/devices.hpp || { echo "keybit fix failed"; exit 1; }
 
       - name: Rewrite filter.hpp (EV_KEY passthrough)
         run: |
@@ -536,7 +535,6 @@ jobs:
               signal(SIGTERM, sig_handler);
               signal(SIGINT, sig_handler);
 
-              // Clean stale editing marker from a previous crash
               unlink(EDITING_FILE);
 
               DeviceInfo touch = find_touchscreen();
@@ -620,12 +618,160 @@ jobs:
           CPPEOF
           grep -n 'EDITING_FILE' app/src/main/cpp/main.cpp || { echo "main patch failed"; exit 1; }
 
-      - name: Patch daemon launcher (kill stale instance first)
+      - name: Rewrite DaemonInstaller.kt (one-time su + alive check)
         run: |
           set -e
-          sed -i 's|val cmd = "exec ${exe.absolutePath} " +|val cmd = "killall -9 inputblockerd 2>/dev/null; sleep 0.3; exec ${exe.absolutePath} " +|' \
-            app/src/main/java/com/inputblocker/root/DaemonInstaller.kt
-          grep -n 'killall -9 inputblockerd' app/src/main/java/com/inputblocker/root/DaemonInstaller.kt || { echo "launcher patch failed"; exit 1; }
+          cat > app/src/main/java/com/inputblocker/root/DaemonInstaller.kt << 'KTEOF'
+          package com.inputblocker.root
+
+          import android.content.Context
+          import java.io.File
+
+          object DaemonInstaller {
+              const val DAEMON_NAME = "inputblockerd"
+
+              fun install(ctx: Context): File {
+                  val dest = File(ctx.filesDir, DAEMON_NAME)
+                  val marker = File(ctx.filesDir, ".installed")
+                  if (!dest.exists() || dest.length() == 0L) {
+                      ctx.assets.open("inputblockerd-armv7").use { ins ->
+                          dest.outputStream().use { ins.copyTo(it) }
+                      }
+                      marker.delete()
+                  }
+                  dest.setExecutable(true, false)
+                  if (!marker.exists()) {
+                      runSu("chmod 755 ${dest.absolutePath}")
+                      marker.writeText("1")
+                  }
+                  return dest
+              }
+
+              fun isRunning(ctx: Context): Boolean {
+                  val hb = File(ctx.filesDir, "heartbeat")
+                  return hb.exists() && System.currentTimeMillis() - hb.lastModified() < 45_000
+              }
+
+              fun runSu(cmd: String): String {
+                  val p = ProcessBuilder("su", "-c", cmd)
+                      .redirectErrorStream(true).start()
+                  val out = p.inputStream.bufferedReader().readText()
+                  p.waitFor()
+                  return out
+              }
+
+              fun launchDaemon(ctx: Context): Process {
+                  val exe = install(ctx)
+                  val cfg = File(ctx.filesDir, "active.conf").absolutePath
+                  val log = File(ctx.filesDir, "blocklog.txt").absolutePath
+                  val pause = File(ctx.filesDir, "pause").absolutePath
+                  val hb = File(ctx.filesDir, "heartbeat").absolutePath
+                  val dims = File(ctx.filesDir, "native_dims.txt").absolutePath
+                  val cmd = "killall -9 inputblockerd 2>/dev/null; sleep 0.3; exec ${exe.absolutePath} " +
+                            "--config $cfg --log $log --pause $pause --heartbeat $hb --dims $dims"
+                  return ProcessBuilder("su", "-c", cmd)
+                      .redirectErrorStream(true).start()
+              }
+          }
+          KTEOF
+          grep -n 'isRunning' app/src/main/java/com/inputblocker/root/DaemonInstaller.kt || { echo "installer patch failed"; exit 1; }
+
+      - name: Rewrite FilterService.kt (skip su when daemon alive)
+        run: |
+          set -e
+          cat > app/src/main/java/com/inputblocker/root/FilterService.kt << 'KTEOF'
+          package com.inputblocker.root
+
+          import android.app.*
+          import android.content.Intent
+          import android.os.Build
+          import android.os.IBinder
+          import androidx.core.app.NotificationCompat
+          import java.io.File
+
+          class FilterService : Service() {
+              private var proc: Process? = null
+              private var hbThread: Thread? = null
+              private var watcher: ForegroundAppWatcher? = null
+              private var running = false
+
+              override fun onBind(intent: Intent?): IBinder? = null
+
+              override fun onCreate() {
+                  super.onCreate()
+                  createChannel()
+                  ProfileManager.ensureDefault(this)
+                  if (!ProfileManager.activeConf(this).exists())
+                      ProfileManager.activate(this, "default")
+                  try { DaemonInstaller.install(this) } catch (_: Throwable) { }
+                  watcher = ForegroundAppWatcher(this).also { it.start() }
+                  AdaptiveOptimizer.start(this)
+              }
+
+              override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+                  if (intent?.action == "STOP") {
+                      stopFilter(); stopSelf(); return START_NOT_STICKY
+                  }
+                  if (!running) startFilter()
+                  return START_STICKY
+              }
+
+              private fun startFilter() {
+                  running = true
+                  startForeground(1, notification("Filtering active — Home×3 to pause"))
+                  if (!DaemonInstaller.isRunning(this)) {
+                      Thread {
+                          try {
+                              proc = DaemonInstaller.launchDaemon(this)
+                              proc!!.inputStream.bufferedReader().forEachLine { }
+                          } catch (e: Exception) {
+                              running = false; stopSelf()
+                          }
+                      }.start()
+                  }
+                  hbThread = Thread {
+                      val hb = File(filesDir, "heartbeat")
+                      while (running) {
+                          try {
+                              hb.writeText(System.currentTimeMillis().toString())
+                              Thread.sleep(30_000)
+                          } catch (_: InterruptedException) { break }
+                          catch (_: Exception) { }
+                      }
+                  }.also { it.start() }
+              }
+
+              private fun stopFilter() {
+                  running = false
+                  hbThread?.interrupt()
+                  proc?.destroy()
+                  proc = null
+                  watcher?.stop()
+                  AdaptiveOptimizer.stop()
+                  try { DaemonInstaller.runSu("pkill -f inputblockerd") } catch (_: Exception) {}
+              }
+
+              override fun onDestroy() { stopFilter(); super.onDestroy() }
+
+              private fun createChannel() {
+                  if (Build.VERSION.SDK_INT >= 26) {
+                      val ch = NotificationChannel(
+                          "ib", "InputBlocker", NotificationManager.IMPORTANCE_LOW)
+                      (getSystemService(NOTIFICATION_SERVICE) as NotificationManager)
+                          .createNotificationChannel(ch)
+                  }
+              }
+
+              private fun notification(text: String): Notification =
+                  NotificationCompat.Builder(this, "ib")
+                      .setContentTitle("InputBlocker")
+                      .setContentText(text)
+                      .setSmallIcon(android.R.drawable.ic_lock_idle_lock)
+                      .setOngoing(true)
+                      .build()
+          }
+          KTEOF
+          grep -n 'isRunning' app/src/main/java/com/inputblocker/root/FilterService.kt || { echo "service patch failed"; exit 1; }
 
       - name: Patch region editor layout
         run: |
@@ -1074,27 +1220,55 @@ jobs:
           KTEOF
           echo "RegionEditorView.kt rewritten"
 
-      - name: Add BootReceiver.kt
+      - name: Rewrite BootReceiver.kt (notification only — no crash)
         run: |
           set -e
           cat > app/src/main/java/com/inputblocker/root/BootReceiver.kt << 'KTEOF'
           package com.inputblocker.root
 
+          import android.app.NotificationChannel
+          import android.app.NotificationManager
+          import android.app.PendingIntent
           import android.content.BroadcastReceiver
           import android.content.Context
           import android.content.Intent
-          import androidx.core.content.ContextCompat
+          import android.os.Build
+          import androidx.core.app.NotificationCompat
 
           class BootReceiver : BroadcastReceiver() {
               override fun onReceive(context: Context, intent: Intent?) {
-                  val prefs = context.getSharedPreferences("ib", Context.MODE_PRIVATE)
-                  if (!prefs.getBoolean("boot_start", false)) return
-                  val svc = Intent(context, FilterService::class.java)
-                  ContextCompat.startForegroundService(context, svc)
+                  try {
+                      val prefs = context.getSharedPreferences("ib", Context.MODE_PRIVATE)
+                      if (!prefs.getBoolean("boot_start", false)) return
+
+                      val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+                      if (Build.VERSION.SDK_INT >= 26) {
+                          nm.createNotificationChannel(
+                              NotificationChannel("ib_boot", "InputBlocker boot", NotificationManager.IMPORTANCE_DEFAULT)
+                          )
+                      }
+
+                      val pi = PendingIntent.getActivity(
+                          context, 0,
+                          Intent(context, MainActivity::class.java),
+                          PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+                      )
+
+                      val n = NotificationCompat.Builder(context, "ib_boot")
+                          .setContentTitle("InputBlocker")
+                          .setContentText("Tap to open and start filtering")
+                          .setSmallIcon(android.R.drawable.ic_lock_idle_lock)
+                          .setContentIntent(pi)
+                          .setAutoCancel(true)
+                          .build()
+
+                      nm.notify(2, n)
+                  } catch (_: Throwable) {
+                  }
               }
           }
           KTEOF
-          echo "BootReceiver.kt added"
+          grep -n 'Tap to open' app/src/main/java/com/inputblocker/root/BootReceiver.kt || { echo "boot patch failed"; exit 1; }
 
       - name: Rewrite MainActivity.kt (boot checkbox + heartbeat detection)
         run: |
@@ -1204,7 +1378,7 @@ jobs:
           KTEOF
           echo "MainActivity.kt rewritten"
 
-      - name: Rewrite activity_main.xml (add boot checkbox)
+      - name: Rewrite activity_main.xml (boot checkbox label)
         run: |
           set -e
           cat > app/src/main/res/layout/activity_main.xml << 'XMLEOF'
@@ -1229,7 +1403,7 @@ jobs:
               <CheckBox android:id="@+id/boot_check"
                   android:layout_width="wrap_content"
                   android:layout_height="wrap_content"
-                  android:text="Start on boot"/>
+                  android:text="Notify on boot (tap to start)"/>
 
               <Button android:id="@+id/profiles"
                   android:layout_width="match_parent"
@@ -1263,6 +1437,6 @@ jobs:
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
-          name: InputBlockerRoot-debug-apk-v11
+          name: InputBlockerRoot-debug-apk-v13
           path: app/build/outputs/apk/debug/*.apk
           if-no-files-found: error
