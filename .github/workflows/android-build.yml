@@ -1,4 +1,4 @@
-name: Build Ghostblock
+name: Build UmbraTouch
 
 on:
   workflow_dispatch:
@@ -8,7 +8,7 @@ on:
 jobs:
   build:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 40
 
     steps:
       - name: Checkout repo
@@ -78,24 +78,61 @@ jobs:
       - name: Verify structure
         run: |
           test -f settings.gradle.kts || { echo "missing settings.gradle.kts"; exit 1; }
-          test -f app/build.gradle.kts || { echo "missing app/build.gradle.kts"; exit 1; }
           test -f app/src/main/cpp/main.cpp || { echo "missing main.cpp"; exit 1; }
           test -f build_daemon.sh || { echo "missing build_daemon.sh"; exit 1; }
           echo "structure OK"
 
-      - name: Rewrite AndroidManifest.xml
+      - name: Rewrite Gradle + Manifest
         run: |
           set -e
-          cat > app/src/main/AndroidManifest.xml << 'XMLEOF'
+          cat > app/build.gradle.kts << 'EOF'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+
+          android {
+              namespace = "com.umbratouch.app"
+              compileSdk = 33
+
+              defaultConfig {
+                  applicationId = "com.umbratouch.app"
+                  minSdk = 26
+                  targetSdk = 33
+                  versionCode = 4
+                  versionName = "4.0"
+              }
+
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions {
+                  jvmTarget = "17"
+              }
+
+              packaging {
+                  jniLibs { useLegacyPackaging = true }
+              }
+          }
+
+          dependencies {
+              implementation("androidx.core:core-ktx:1.10.1")
+              implementation("androidx.appcompat:appcompat:1.6.1")
+              implementation("com.google.android.material:material:1.9.0")
+          }
+          EOF
+
+          cat > app/src/main/AndroidManifest.xml << 'EOF'
           <?xml version="1.0" encoding="utf-8"?>
           <manifest xmlns:android="http://schemas.android.com/apk/res/android"
               xmlns:tools="http://schemas.android.com/tools">
 
               <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
               <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
+              <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED"/>
               <uses-permission android:name="android.permission.PACKAGE_USAGE_STATS"
                   tools:ignore="ProtectedPermissions"/>
-              <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED"/>
 
               <application
                   android:allowBackup="false"
@@ -131,39 +168,13 @@ jobs:
                   </receiver>
               </application>
           </manifest>
-          XMLEOF
-          echo "manifest rewritten"
-
-      - name: Patch Gradle config (minSdk 26 + JVM 17 + version)
-        run: |
-          set -e
-          sed -i 's/minSdk = [0-9]*/minSdk = 26/' app/build.gradle.kts
-          sed -i 's/versionCode = [0-9]*/versionCode = 17/' app/build.gradle.kts
-          sed -i 's/versionName = "[^"]*"/versionName = "3.0"/' app/build.gradle.kts
-          cat >> app/build.gradle.kts <<'EOF'
-          android {
-              compileOptions {
-                  sourceCompatibility = JavaVersion.VERSION_17
-                  targetCompatibility = JavaVersion.VERSION_17
-              }
-              kotlinOptions {
-                  jvmTarget = "17"
-              }
-          }
           EOF
-          grep -E 'minSdk|version(Code|Name)' app/build.gradle.kts
+          echo "gradle + manifest rewritten"
 
-      - name: Patch Profile.regions val -> var
+      - name: Rewrite C++ daemon
         run: |
           set -e
-          sed -i 's/val regions: MutableList<Region>/var regions: MutableList<Region>/' \
-            app/src/main/java/com/inputblocker/root/Config.kt
-          grep -n 'var regions' app/src/main/java/com/inputblocker/root/Config.kt || true
-
-      - name: Rewrite devices.hpp (254 keybit + full props)
-        run: |
-          set -e
-          cat > app/src/main/cpp/devices.hpp << 'CPPEOF'
+          cat > app/src/main/cpp/devices.hpp << 'EOF'
           #pragma once
           #include <linux/input.h>
           #include <linux/uinput.h>
@@ -185,6 +196,8 @@ jobs:
           #ifndef KEY_APP_SWITCH
           #define KEY_APP_SWITCH 580
           #endif
+
+          static const char* VIRTUAL_TOUCH_NAME = "UmbraTouch Virtual Touch";
 
           struct DeviceInfo {
               std::string path;
@@ -302,7 +315,7 @@ jobs:
               ioctl(fd, UI_SET_KEYBIT, KEY_VOLUMEDOWN);
 
               struct uinput_user_dev uidev = {};
-              snprintf(uidev.name, UINPUT_MAX_NAME_SIZE, "InputBlocker Virtual Touch");
+              snprintf(uidev.name, UINPUT_MAX_NAME_SIZE, "%s", VIRTUAL_TOUCH_NAME);
               uidev.id.bustype = BUS_VIRTUAL;
               uidev.id.vendor = 0x1234;
               uidev.id.product = 0x5678;
@@ -319,32 +332,103 @@ jobs:
               ioctl(fd, UI_DEV_CREATE);
               return fd;
           }
-          CPPEOF
-          grep -n 'UI_SET_KEYBIT, 254' app/src/main/cpp/devices.hpp || { echo "device patch failed"; exit 1; }
+          EOF
 
-      - name: Rewrite filter.hpp
-        run: |
-          set -e
-          cat > app/src/main/cpp/filter.hpp << 'CPPEOF'
+          cat > app/src/main/cpp/config.hpp << 'EOF'
+          #pragma once
+          #include <fstream>
+          #include <cstdio>
+          #include <vector>
+          #include <string>
+
+          struct Region {
+              int type = 0;
+              float x1 = 0, y1 = 0, x2 = 0, y2 = 0;
+              float min_pressure = 0.0f;
+              int min_duration = 0;
+              bool is_exclude = false;
+          };
+
+          struct Config {
+              std::vector<Region> regions;
+              bool load(const std::string& path) {
+                  regions.clear();
+                  std::ifstream f(path);
+                  if (!f) return false;
+                  std::string line;
+                  while (std::getline(f, line)) {
+                      if (line.empty() || line[0] == '#') continue;
+                      Region r;
+                      int excl = 0;
+                      if (sscanf(line.c_str(), "%d,%d,%f,%f,%f,%f,%f,%d",
+                                 &excl, &r.type, &r.x1, &r.y1, &r.x2, &r.y2,
+                                 &r.min_pressure, &r.min_duration) == 8) {
+                          r.is_exclude = excl != 0;
+                          if (r.x1 > r.x2) { float t = r.x1; r.x1 = r.x2; r.x2 = t; }
+                          if (r.y1 > r.y2) { float t = r.y1; r.y1 = r.y2; r.y2 = t; }
+                          regions.push_back(r);
+                      }
+                  }
+                  return true;
+              }
+          };
+
+          static inline bool in_region(const Region& r, float x, float y) {
+              switch (r.type) {
+                  case 0:
+                      return x >= r.x1 && x <= r.x2 && y >= r.y1 && y <= r.y2;
+                  case 1: {
+                      float cx = (r.x1 + r.x2) * 0.5f;
+                      float cy = (r.y1 + r.y2) * 0.5f;
+                      float rad = (r.x2 - r.x1) * 0.5f;
+                      float dx = x - cx, dy = y - cy;
+                      return dx * dx + dy * dy <= rad * rad;
+                  }
+                  case 2: {
+                      float cx = (r.x1 + r.x2) * 0.5f;
+                      float cy = (r.y1 + r.y2) * 0.5f;
+                      float rx = (r.x2 - r.x1) * 0.5f;
+                      float ry = (r.y2 - r.y1) * 0.5f;
+                      if (rx == 0 || ry == 0) return false;
+                      float dx = (x - cx) / rx;
+                      float dy = (y - cy) / ry;
+                      return dx * dx + dy * dy <= 1.0f;
+                  }
+              }
+              return false;
+          }
+          EOF
+
+          cat > app/src/main/cpp/filter.hpp << 'EOF'
           #pragma once
           #include "devices.hpp"
           #include "config.hpp"
           #include <atomic>
           #include <chrono>
           #include <vector>
-          #include <set>
           #include <algorithm>
+          #include <cstdio>
+          #include <cstdint>
+          #include <ctime>
           #include <sys/stat.h>
+          #include <fcntl.h>
 
-          static inline int64_t now_ms() {
+          static inline int64_t mono_ms() {
               using namespace std::chrono;
               return duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();
           }
 
           struct SlotState {
               int tracking_id = -1;
-              float x = 0, y = 0, pressure = 0;
+              bool active = false;
+              bool dropped = false;
+              bool committed = false;
+              bool hold_eval = false;
+              bool logged = false;
+              int hold_ms = 0;
               int64_t down_time = 0;
+              int64_t hold_until = 0;
+              float x = 0, y = 0, pressure = 0;
               bool was_emitted = false;
               std::vector<struct input_event> pending;
           };
@@ -356,14 +440,12 @@ jobs:
               std::vector<SlotState> slots;
               int current_slot = 0;
               bool btn_touch_state = false;
-              std::atomic<bool>* paused_ptr = nullptr;
               std::string ghost_log_path;
-              std::string pause_path;
-
+              std::atomic<bool>* stop_ptr = nullptr;
+              bool bypass = false;
               int g_max_fingers = 0;
               float g_min_pressure = 0.0f;
-              int g_max_duration = 0;
-
+              int g_min_duration = 0;
               int home_count = 0;
               int64_t home_last_ms = 0;
 
@@ -378,131 +460,149 @@ jobs:
               void set_globals(int mf, float mp, int md) {
                   g_max_fingers = mf;
                   g_min_pressure = mp;
-                  g_max_duration = md;
+                  g_min_duration = md;
               }
-              void set_paused(std::atomic<bool>* p) { paused_ptr = p; }
               void set_log_path(const std::string& p) { ghost_log_path = p; }
-              void set_pause_path(const std::string& p) { pause_path = p; }
-              bool is_paused() const { return paused_ptr && paused_ptr->load(); }
+              void set_stop_ptr(std::atomic<bool>* p) { stop_ptr = p; }
+              void set_bypass(bool b) { bypass = b; }
 
               void process_events(struct input_event* evs, int count, int ufd) {
                   for (int i = 0; i < count; i++) {
                       auto& ev = evs[i];
 
-                      if (ev.type == EV_KEY && ev.code == BTN_TOUCH) continue;
-                      if (ev.type == EV_SYN && ev.code == SYN_MT_REPORT) continue;
-
+                      if (ev.type == EV_SYN && ev.code == SYN_DROPPED) {
+                          handle_dropped(ufd);
+                          continue;
+                      }
                       if (ev.type == EV_KEY) {
-                          write(ufd, &ev, sizeof(ev));
-
-                          if (ev.code == KEY_HOME || ev.code == KEY_HOMEPAGE) {
-                              if (ev.value == 1) {
-                                  int64_t t = now_ms();
-                                  if (t - home_last_ms < 1500) home_count++;
-                                  else home_count = 1;
-                                  home_last_ms = t;
-                                  if (home_count >= 3) {
-                                      toggle_pause();
-                                      home_count = 0;
-                                  }
+                          if (ev.code == BTN_TOUCH || ev.code == BTN_TOOL_FINGER) continue;
+                          write_ev(ufd, ev);
+                          if ((ev.code == KEY_HOME || ev.code == KEY_HOMEPAGE) && ev.value == 1) {
+                              int64_t t = mono_ms();
+                              if (t - home_last_ms < 1500) home_count++;
+                              else home_count = 1;
+                              home_last_ms = t;
+                              if (home_count >= 3) {
+                                  home_count = 0;
+                                  if (stop_ptr) stop_ptr->store(false);
                               }
                           }
                           continue;
                       }
+                      if (ev.type == EV_SYN && ev.code == SYN_MT_REPORT) continue;
 
                       if (ev.type == EV_ABS && ev.code == ABS_MT_SLOT) {
                           current_slot = ev.value;
-                          if (current_slot >= (int)slots.size())
-                              slots.resize(current_slot + 1);
+                          if (current_slot < 0) current_slot = 0;
+                          if (current_slot >= (int)slots.size()) slots.resize(current_slot + 1);
                           continue;
                       }
-
-                      if (current_slot >= (int)slots.size())
-                          slots.resize(current_slot + 1);
+                      if (current_slot >= (int)slots.size()) slots.resize(current_slot + 1);
                       auto& slot = slots[current_slot];
 
                       if (ev.type == EV_ABS && ev.code == ABS_MT_TRACKING_ID) {
-                          if (ev.value == -1) slot.tracking_id = -1;
-                          else {
+                          if (ev.value == -1) {
+                              if (slot.active) {
+                                  if (!slot.committed) {
+                                      if (!slot.hold_eval) {
+                                          slot.hold_eval = true;
+                                          if (!bypass) {
+                                              if (pressure_ghost(slot.x, slot.y, slot.pressure)) {
+                                                  if (!slot.logged) { log_ghost(slot.x, slot.y); slot.logged = true; }
+                                              } else {
+                                                  int h = compute_hold(slot.x, slot.y);
+                                                  if (h > 0 && !slot.logged) { log_ghost(slot.x, slot.y); slot.logged = true; }
+                                              }
+                                          }
+                                      } else if (!slot.logged && slot.hold_ms > 0) {
+                                          log_ghost(slot.x, slot.y);
+                                          slot.logged = true;
+                                      }
+                                  }
+                              }
+                              slot.tracking_id = -1;
+                              slot.active = false;
+                              slot.dropped = false;
+                              slot.committed = false;
+                              slot.hold_eval = false;
+                              slot.hold_ms = 0;
+                              slot.pending.clear();
+                          } else {
                               slot.tracking_id = ev.value;
-                              slot.down_time = now_ms();
+                              slot.active = true;
+                              slot.dropped = false;
+                              slot.committed = false;
+                              slot.hold_eval = false;
+                              slot.logged = false;
+                              slot.hold_ms = 0;
+                              slot.down_time = mono_ms();
+                              slot.hold_until = 0;
+                              slot.x = 0; slot.y = 0; slot.pressure = 0;
                               slot.was_emitted = false;
                               slot.pending.clear();
                               slot.pending.push_back(ev);
                           }
                           continue;
                       }
+
+                      if (!slot.active) continue;
+
                       if (ev.type == EV_ABS && ev.code == ABS_MT_POSITION_X) {
                           slot.x = (float)ev.value / abs_x_max;
-                          slot.pending.push_back(ev);
+                          if (!slot.dropped) slot.pending.push_back(ev);
                           continue;
                       }
                       if (ev.type == EV_ABS && ev.code == ABS_MT_POSITION_Y) {
                           slot.y = (float)ev.value / abs_y_max;
-                          slot.pending.push_back(ev);
+                          if (!slot.dropped) slot.pending.push_back(ev);
                           continue;
                       }
                       if (ev.type == EV_ABS && ev.code == ABS_MT_PRESSURE) {
                           slot.pressure = (float)ev.value / abs_pressure_max;
-                          slot.pending.push_back(ev);
+                          if (!slot.dropped) slot.pending.push_back(ev);
                           continue;
                       }
                       if (ev.type == EV_SYN && ev.code == SYN_REPORT) {
-                          emit_frame(ufd, ev);
+                          flush(ufd, &ev);
                           continue;
                       }
-                      slot.pending.push_back(ev);
+                      if (!slot.dropped) slot.pending.push_back(ev);
+                  }
+              }
+
+              void tick(int ufd) {
+                  int64_t now = mono_ms();
+                  bool due = false;
+                  for (auto& s : slots) {
+                      if (s.tracking_id >= 0 && s.active && !s.dropped && !s.committed && s.hold_eval && now >= s.hold_until) {
+                          due = true;
+                          break;
+                      }
+                      if (bypass && s.tracking_id >= 0 && s.active && !s.dropped && !s.committed) {
+                          due = true;
+                          break;
+                      }
+                  }
+                  if (due) {
+                      struct input_event syn = {};
+                      syn.type = EV_SYN;
+                      syn.code = SYN_REPORT;
+                      syn.value = 0;
+                      flush(ufd, &syn);
                   }
               }
 
           private:
-              void toggle_pause() {
-                  if (pause_path.empty()) return;
-                  struct stat st;
-                  bool was_paused = (stat(pause_path.c_str(), &st) == 0);
-                  if (was_paused) unlink(pause_path.c_str());
-                  else {
-                      int fd = open(pause_path.c_str(), O_CREAT | O_WRONLY, 0644);
-                      if (fd >= 0) close(fd);
-                  }
-                  if (paused_ptr) paused_ptr->store(!was_paused);
-              }
-
-              void emit_slot_header(int ufd, int slot_idx) {
-                  struct input_event ev = {};
-                  ev.type = EV_ABS; ev.code = ABS_MT_SLOT; ev.value = slot_idx;
+              void write_ev(int ufd, const struct input_event& ev) {
                   write(ufd, &ev, sizeof(ev));
               }
-
-              bool is_ghost(const SlotState& slot) {
-                  if (is_paused()) return false;
-
-                  if (has_pressure && g_min_pressure > 0 && slot.pressure < g_min_pressure) {
-                      log_ghost(slot.x, slot.y);
-                      return true;
-                  }
-                  if (g_max_duration > 0) {
-                      int64_t dur = now_ms() - slot.down_time;
-                      if (dur > g_max_duration) {
-                          log_ghost(slot.x, slot.y);
-                          return true;
-                      }
-                  }
-
-                  for (const auto& r : regions) {
-                      if (!in_region(r, slot.x, slot.y)) continue;
-                      if (r.is_exclude) return false;
-                      bool p_fail = has_pressure && slot.pressure < r.min_pressure;
-                      int64_t dur = now_ms() - slot.down_time;
-                      bool d_fail = r.max_duration > 0 && dur > r.max_duration;
-                      if (p_fail || d_fail) {
-                          log_ghost(slot.x, slot.y);
-                          return true;
-                      }
-                  }
-                  return false;
+              void emit_slot_header(int ufd, int idx) {
+                  struct input_event ev = {};
+                  ev.type = EV_ABS;
+                  ev.code = ABS_MT_SLOT;
+                  ev.value = idx;
+                  write_ev(ufd, ev);
               }
-
               void log_ghost(float x, float y) {
                   if (ghost_log_path.empty()) return;
                   FILE* f = fopen(ghost_log_path.c_str(), "a");
@@ -510,75 +610,218 @@ jobs:
                   fprintf(f, "%.4f,%.4f\n", x, y);
                   fclose(f);
               }
-
-              void emit_frame(int ufd, struct input_event& syn_report) {
-                  std::set<size_t> ghost_slots;
-                  if (g_max_fingers > 0 && !is_paused()) {
-                      std::vector<size_t> active;
-                      for (size_t i = 0; i < slots.size(); i++) {
-                          if (slots[i].tracking_id >= 0) active.push_back(i);
+              bool pressure_ghost(float x, float y, float p) {
+                  if (!has_pressure) return false;
+                  if (g_min_pressure > 0 && p < g_min_pressure) return true;
+                  for (const auto& r : regions) {
+                      if (!in_region(r, x, y)) continue;
+                      if (r.is_exclude) return false;
+                      if (r.min_pressure > 0 && p < r.min_pressure) return true;
+                  }
+                  return false;
+              }
+              int compute_hold(float x, float y) {
+                  int h = g_min_duration;
+                  bool excl = false;
+                  for (const auto& r : regions) {
+                      if (!in_region(r, x, y)) continue;
+                      if (r.is_exclude) { excl = true; continue; }
+                      if (r.min_duration > h) h = r.min_duration;
+                  }
+                  if (excl) h = g_min_duration;
+                  return h;
+              }
+              void handle_dropped(int ufd) {
+                  for (size_t i = 0; i < slots.size(); ++i) {
+                      auto& s = slots[i];
+                      if (s.was_emitted) {
+                          emit_slot_header(ufd, (int)i);
+                          struct input_event ev = {};
+                          ev.type = EV_ABS;
+                          ev.code = ABS_MT_TRACKING_ID;
+                          ev.value = -1;
+                          write_ev(ufd, ev);
                       }
-                      if ((int)active.size() > g_max_fingers) {
-                          std::sort(active.begin(), active.end(),
-                              [&](size_t a, size_t b) {
-                                  return slots[a].down_time < slots[b].down_time;
-                              });
-                          for (size_t k = g_max_fingers; k < active.size(); k++) {
-                              ghost_slots.insert(active[k]);
-                              log_ghost(slots[active[k]].x, slots[active[k]].y);
+                      s.tracking_id = -1;
+                      s.active = false;
+                      s.dropped = false;
+                      s.committed = false;
+                      s.hold_eval = false;
+                      s.hold_ms = 0;
+                      s.was_emitted = false;
+                      s.pending.clear();
+                  }
+                  struct input_event syn = {};
+                  syn.type = EV_SYN;
+                  syn.code = SYN_REPORT;
+                  write_ev(ufd, syn);
+              }
+              void flush(int ufd, struct input_event* syn) {
+                  if (g_max_fingers > 0 && !bypass) {
+                      std::vector<size_t> act;
+                      for (size_t i = 0; i < slots.size(); ++i) {
+                          auto& s = slots[i];
+                          if (s.tracking_id >= 0 && s.active && !s.dropped) act.push_back(i);
+                      }
+                      if ((int)act.size() > g_max_fingers) {
+                          std::sort(act.begin(), act.end(), [&](size_t a, size_t b) {
+                              return slots[a].down_time < slots[b].down_time;
+                          });
+                          for (size_t k = g_max_fingers; k < act.size(); ++k) {
+                              auto& s = slots[act[k]];
+                              if (!s.logged) { log_ghost(s.x, s.y); s.logged = true; }
+                              if (s.was_emitted) {
+                                  emit_slot_header(ufd, (int)act[k]);
+                                  struct input_event ev = {};
+                                  ev.type = EV_ABS;
+                                  ev.code = ABS_MT_TRACKING_ID;
+                                  ev.value = -1;
+                                  write_ev(ufd, ev);
+                                  s.was_emitted = false;
+                              }
+                              s.dropped = true;
+                              s.active = false;
+                              s.pending.clear();
                           }
                       }
                   }
 
                   bool any_down = false;
-                  for (size_t i = 0; i < slots.size(); i++) {
-                      auto& slot = slots[i];
-                      if (slot.tracking_id < 0) {
-                          if (slot.was_emitted) {
-                              emit_slot_header(ufd, i);
+                  for (size_t i = 0; i < slots.size(); ++i) {
+                      auto& s = slots[i];
+                      if (s.tracking_id < 0) {
+                          if (s.was_emitted) {
+                              emit_slot_header(ufd, (int)i);
                               struct input_event ev = {};
-                              ev.type = EV_ABS; ev.code = ABS_MT_TRACKING_ID; ev.value = -1;
-                              write(ufd, &ev, sizeof(ev));
-                              slot.was_emitted = false;
+                              ev.type = EV_ABS;
+                              ev.code = ABS_MT_TRACKING_ID;
+                              ev.value = -1;
+                              write_ev(ufd, ev);
+                              s.was_emitted = false;
                           }
-                          slot.pending.clear();
+                          s.pending.clear();
                           continue;
                       }
-                      bool ghost = is_ghost(slot) || ghost_slots.count(i) > 0;
-                      if (!ghost) {
-                          emit_slot_header(ufd, i);
-                          for (auto& e : slot.pending) write(ufd, &e, sizeof(e));
-                          slot.was_emitted = true;
-                          slot.pending.clear();
-                          any_down = true;
-                      } else if (slot.was_emitted) {
-                          emit_slot_header(ufd, i);
-                          struct input_event ev = {};
-                          ev.type = EV_ABS; ev.code = ABS_MT_TRACKING_ID; ev.value = -1;
-                          write(ufd, &ev, sizeof(ev));
-                          slot.was_emitted = false;
-                          slot.pending.clear();
-                      } else {
-                          slot.pending.clear();
+                      if (!s.active || s.dropped) { s.pending.clear(); continue; }
+
+                      if (!s.hold_eval) {
+                          s.hold_eval = true;
+                          if (!bypass) {
+                              if (pressure_ghost(s.x, s.y, s.pressure)) {
+                                  if (!s.logged) { log_ghost(s.x, s.y); s.logged = true; }
+                                  s.dropped = true;
+                                  s.active = false;
+                                  s.pending.clear();
+                                  if (s.was_emitted) {
+                                      emit_slot_header(ufd, (int)i);
+                                      struct input_event ev = {};
+                                      ev.type = EV_ABS;
+                                      ev.code = ABS_MT_TRACKING_ID;
+                                      ev.value = -1;
+                                      write_ev(ufd, ev);
+                                      s.was_emitted = false;
+                                  }
+                                  continue;
+                              }
+                              s.hold_ms = compute_hold(s.x, s.y);
+                          } else {
+                              s.hold_ms = 0;
+                          }
+                          if (s.hold_ms > 0) s.hold_until = s.down_time + s.hold_ms;
+                          else s.committed = true;
                       }
+
+                      if (!s.committed) {
+                          if (mono_ms() >= s.hold_until) {
+                              s.committed = true;
+                          } else {
+                              if (s.pending.size() > 1024) {
+                                  std::vector<struct input_event> keep;
+                                  keep.push_back(s.pending.front());
+                                  size_t start = s.pending.size() - 256;
+                                  for (size_t k = start; k < s.pending.size(); ++k) keep.push_back(s.pending[k]);
+                                  s.pending.swap(keep);
+                              }
+                              continue;
+                          }
+                      }
+
+                      if (s.committed && s.pending.empty() && s.was_emitted) {
+                          any_down = true;
+                          continue;
+                      }
+
+                      emit_slot_header(ufd, (int)i);
+                      for (auto& e : s.pending) write_ev(ufd, e);
+                      s.pending.clear();
+                      s.was_emitted = true;
+                      any_down = true;
                   }
+
                   if (any_down != btn_touch_state) {
                       struct input_event ev = {};
-                      ev.type = EV_KEY; ev.code = BTN_TOUCH;
+                      ev.type = EV_KEY;
+                      ev.code = BTN_TOUCH;
                       ev.value = any_down ? 1 : 0;
-                      write(ufd, &ev, sizeof(ev));
+                      write_ev(ufd, ev);
                       btn_touch_state = any_down;
                   }
-                  write(ufd, &syn_report, sizeof(syn_report));
+                  if (syn) write_ev(ufd, *syn);
               }
           };
-          CPPEOF
-          grep -n 'g_max_fingers' app/src/main/cpp/filter.hpp || { echo "filter patch failed"; exit 1; }
+          EOF
 
-      - name: Rewrite main.cpp (auto keylayout per device)
-        run: |
-          set -e
-          cat > app/src/main/cpp/main.cpp << 'CPPEOF'
+          cat > app/src/main/cpp/emergency.hpp << 'EOF'
+          #pragma once
+          #include "devices.hpp"
+          #include <atomic>
+          #include <cstdio>
+          #include <ctime>
+          #include <linux/input.h>
+
+          #ifndef KEY_HOMEPAGE
+          #define KEY_HOMEPAGE 172
+          #endif
+          #ifndef KEY_HOME
+          #define KEY_HOME 102
+          #endif
+
+          static inline int64_t em_now_ms() {
+              struct timespec ts;
+              clock_gettime(CLOCK_MONOTONIC, &ts);
+              return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+          }
+
+          static void emergency_loop(DeviceInfo home_dev,
+                                     std::string /*unused*/,
+                                     std::atomic<bool>* running) {
+              if (home_dev.fd < 0) return;
+              int count = 0;
+              int64_t last = 0;
+              while (running->load()) {
+                  struct input_event ev;
+                  ssize_t n = read(home_dev.fd, &ev, sizeof(ev));
+                  if (n != sizeof(ev)) {
+                      usleep(50 * 1000);
+                      continue;
+                  }
+                  if (ev.type == EV_KEY &&
+                      (ev.code == KEY_HOMEPAGE || ev.code == KEY_HOME) &&
+                      ev.value == 1) {
+                      int64_t now = em_now_ms();
+                      if (now - last < 1500) count++;
+                      else count = 1;
+                      last = now;
+                      if (count >= 3) {
+                          count = 0;
+                          running->store(false);
+                      }
+                  }
+              }
+          }
+          EOF
+
+          cat > app/src/main/cpp/main.cpp << 'EOF'
           #include "devices.hpp"
           #include "config.hpp"
           #include "filter.hpp"
@@ -586,39 +829,44 @@ jobs:
           #include <thread>
           #include <poll.h>
           #include <csignal>
+          #include <cerrno>
           #include <sys/stat.h>
+          #include <sys/file.h>
+          #include <cstdlib>
 
           static std::atomic<bool> g_running{true};
           static void sig_handler(int) { g_running.store(false); }
 
-          static const char* EDITING_FILE = "/data/data/com.ghostblock.app/files/editing";
-          static const char* APP_BINARY = "/data/data/com.ghostblock.app/files/inputblockerd";
-          static const char* GLOBALS_FILE = "/data/data/com.ghostblock.app/files/globals.conf";
-          static const char* ASSET_KL = "/data/data/com.ghostblock.app/files/InputBlocker_Virtual_Touch.kl";
-          static const char* OUT_KL = "/data/system/devices/keylayout/InputBlocker_Virtual_Touch.kl";
-
-          static int64_t file_mtime(const std::string& p) {
+          static int64_t file_mtime_wall(const std::string& p) {
               struct stat st;
               if (stat(p.c_str(), &st) != 0) return -1;
               return (int64_t)st.st_mtime * 1000 + st.st_mtim.tv_nsec / 1000000;
           }
+          static int64_t wall_now_ms() {
+              struct timespec ts;
+              clock_gettime(CLOCK_REALTIME, &ts);
+              return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+          }
+          static bool file_exists(const std::string& p) {
+              struct stat st;
+              return stat(p.c_str(), &st) == 0;
+          }
 
-          static void load_globals(int& mf, float& mp, int& md) {
-              mf = 0; mp = 0.10f; md = 0;
-              FILE* f = fopen(GLOBALS_FILE, "r");
+          static void load_globals(const std::string& path, int& mf, float& mp, int& md) {
+              mf = 0; mp = 0.0f; md = 0;
+              FILE* f = fopen(path.c_str(), "r");
               if (!f) return;
-              int imf; float fmp; int imd;
-              if (fscanf(f, "%d,%f,%d", &imf, &fmp, &imd) == 3) {
-                  mf = imf; mp = fmp; md = imd;
+              int a; float b; int c;
+              if (fscanf(f, "%d,%f,%d", &a, &b, &c) == 3) {
+                  mf = a; mp = b; md = c;
               }
               fclose(f);
           }
 
-          static void install_keylayout(int phys_fd) {
+          static void install_keylayout(int phys_fd, const std::string& asset_kl) {
               char name[80] = {0};
               if (ioctl(phys_fd, EVIOCGNAME(sizeof(name)), name) < 0) return;
               if (name[0] == 0) return;
-
               std::string safe;
               for (int i = 0; i < 79 && name[i]; i++) {
                   char c = name[i];
@@ -635,48 +883,44 @@ jobs:
                   "/odm/usr/keylayout/",
                   "/product/usr/keylayout/"
               };
-
               std::string content;
               for (auto d : dirs) {
                   std::string path = std::string(d) + safe + ".kl";
                   FILE* f = fopen(path.c_str(), "r");
                   if (f) {
-                      char buf[8192];
-                      size_t n;
-                      while ((n = fread(buf, 1, sizeof(buf), f)) > 0)
-                          content.append(buf, n);
+                      char buf[8192]; size_t n;
+                      while ((n = fread(buf, 1, sizeof(buf), f)) > 0) content.append(buf, n);
                       fclose(f);
                       if (!content.empty()) break;
                   }
               }
-
               if (content.empty()) {
-                  FILE* f = fopen(ASSET_KL, "r");
+                  FILE* f = fopen(asset_kl.c_str(), "r");
                   if (f) {
                       char buf[8192]; size_t n;
-                      while ((n = fread(buf, 1, sizeof(buf), f)) > 0)
-                          content.append(buf, n);
+                      while ((n = fread(buf, 1, sizeof(buf), f)) > 0) content.append(buf, n);
                       fclose(f);
                   }
               }
-
               if (content.empty()) return;
 
               mkdir("/data/system", 0755);
               mkdir("/data/system/devices", 0755);
               mkdir("/data/system/devices/keylayout", 0755);
-
-              FILE* out = fopen(OUT_KL, "w");
+              const char* out_path = "/data/system/devices/keylayout/UmbraTouch_Virtual_Touch.kl";
+              FILE* out = fopen(out_path, "w");
               if (out) {
                   fwrite(content.data(), 1, content.size(), out);
                   fclose(out);
-                  chmod(OUT_KL, 0644);
-                  fprintf(stderr, "keylayout installed (%zu bytes)\n", content.size());
+                  chmod(out_path, 0644);
+                  std::string cmd = std::string("chcon u:object_r:keylayout_file:s0 ") + out_path +
+                                    " 2>/dev/null || restorecon " + out_path + " 2>/dev/null";
+                  system(cmd.c_str());
               }
           }
 
           int main(int argc, char** argv) {
-              std::string cfg_path, log_path, pause_path, heartbeat_path, dims_path;
+              std::string cfg_path, log_path, pause_path, heartbeat_path, dims_path, appdir;
               for (int i = 1; i < argc; i++) {
                   std::string a = argv[i];
                   if (a == "--config" && i + 1 < argc) cfg_path = argv[++i];
@@ -684,9 +928,10 @@ jobs:
                   else if (a == "--pause" && i + 1 < argc) pause_path = argv[++i];
                   else if (a == "--heartbeat" && i + 1 < argc) heartbeat_path = argv[++i];
                   else if (a == "--dims" && i + 1 < argc) dims_path = argv[++i];
+                  else if (a == "--appdir" && i + 1 < argc) appdir = argv[++i];
               }
               if (cfg_path.empty() || log_path.empty() || pause_path.empty() ||
-                  heartbeat_path.empty()) {
+                  heartbeat_path.empty() || appdir.empty()) {
                   fprintf(stderr, "missing required args\n");
                   return 2;
               }
@@ -694,12 +939,21 @@ jobs:
               signal(SIGTERM, sig_handler);
               signal(SIGINT, sig_handler);
 
-              unlink(EDITING_FILE);
+              int lockfd = open((appdir + "/daemon.lock").c_str(), O_CREAT | O_RDWR, 0666);
+              if (lockfd < 0) return 6;
+              if (flock(lockfd, LOCK_EX | LOCK_NB) != 0) {
+                  close(lockfd);
+                  return 7;
+              }
+
+              std::string editing_path = appdir + "/editing";
+              std::string asset_kl = appdir + "/UmbraTouch_Virtual_Touch.kl";
+              std::string binary_path = appdir + "/inputblockerd";
 
               DeviceInfo touch = find_touchscreen();
-              if (touch.fd < 0) { fprintf(stderr, "no touchscreen\n"); return 3; }
+              if (touch.fd < 0) { close(lockfd); return 3; }
 
-              install_keylayout(touch.fd);
+              install_keylayout(touch.fd, asset_kl);
 
               if (!dims_path.empty()) {
                   FILE* f = fopen(dims_path.c_str(), "w");
@@ -710,37 +964,42 @@ jobs:
               }
 
               int ufd = create_uinput_from_touch(touch.fd);
-              if (ufd < 0) { close(touch.fd); return 4; }
+              if (ufd < 0) { close(touch.fd); close(lockfd); return 4; }
               usleep(200 * 1000);
 
               if (ioctl(touch.fd, EVIOCGRAB, 1) < 0) {
                   fprintf(stderr, "EVIOCGRAB failed\n");
-                  ioctl(ufd, UI_DEV_DESTROY); close(ufd); close(touch.fd);
+                  ioctl(ufd, UI_DEV_DESTROY);
+                  close(ufd);
+                  close(touch.fd);
+                  close(lockfd);
                   return 5;
               }
 
               Config cfg;
               cfg.load(cfg_path);
-              int64_t cfg_mtime = file_mtime(cfg_path);
+              int64_t cfg_mtime = file_mtime_wall(cfg_path);
 
               Filter filter;
               filter.configure(cfg, touch.abs_x_max, touch.abs_y_max,
                                touch.abs_pressure_max, touch.has_pressure);
               filter.set_log_path(log_path);
-              filter.set_pause_path(pause_path);
+              filter.set_stop_ptr(&g_running);
 
-              int g_mf = 0; float g_mp = 0.10f; int g_md = 0;
-              load_globals(g_mf, g_mp, g_md);
+              std::string gpath = appdir + "/globals.conf";
+              int g_mf = 0; float g_mp = 0.0f; int g_md = 0;
+              load_globals(gpath, g_mf, g_mp, g_md);
               filter.set_globals(g_mf, g_mp, g_md);
-              int64_t g_mtime = file_mtime(GLOBALS_FILE);
+              int64_t g_mtime = file_mtime_wall(gpath);
 
-              std::atomic<bool> paused{file_exists(pause_path)};
-              filter.set_paused(&paused);
+              filter.set_bypass(file_exists(editing_path) || file_exists(pause_path));
 
               DeviceInfo home = find_home_device();
               std::thread em_thread;
-              if (!home.path.empty() && home.path != touch.path) {
+              if (home.fd >= 0 && !home.path.empty() && home.path != touch.path) {
                   em_thread = std::thread(emergency_loop, home, pause_path, &g_running);
+              } else if (home.fd >= 0 && home.path == touch.path) {
+                  close(home.fd);
               }
 
               struct pollfd pfd = {};
@@ -749,35 +1008,49 @@ jobs:
 
               int tick = 0;
               while (g_running.load()) {
-                  int r = poll(&pfd, 1, 100);
-                  if (r > 0 && (pfd.revents & POLLIN)) {
-                      struct input_event evs[64];
-                      ssize_t n = read(touch.fd, evs, sizeof(evs));
-                      if (n > 0)
-                          filter.process_events(evs, n / sizeof(struct input_event), ufd);
+                  int r = poll(&pfd, 1, 20);
+                  if (r > 0) {
+                      if (pfd.revents & POLLIN) {
+                          for (;;) {
+                              struct input_event evs[64];
+                              ssize_t n = read(touch.fd, evs, sizeof(evs));
+                              if (n > 0) {
+                                  filter.process_events(evs, (int)(n / sizeof(struct input_event)), ufd);
+                                  continue;
+                              }
+                              if (n < 0 && errno == EINTR) continue;
+                              break;
+                          }
+                      }
+                      if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) {
+                          usleep(50 * 1000);
+                      }
                   }
-                  if (++tick % 5 == 0) {
-                      int64_t mt = file_mtime(cfg_path);
+
+                  filter.tick(ufd);
+
+                  if (++tick % 10 == 0) {
+                      int64_t mt = file_mtime_wall(cfg_path);
                       if (mt != cfg_mtime) {
                           cfg.load(cfg_path);
                           filter.configure(cfg, touch.abs_x_max, touch.abs_y_max,
                                            touch.abs_pressure_max, touch.has_pressure);
                           cfg_mtime = mt;
                       }
-                      int64_t gmt = file_mtime(GLOBALS_FILE);
+                      int64_t gmt = file_mtime_wall(gpath);
                       if (gmt != g_mtime) {
-                          load_globals(g_mf, g_mp, g_md);
+                          load_globals(gpath, g_mf, g_mp, g_md);
                           filter.set_globals(g_mf, g_mp, g_md);
                           g_mtime = gmt;
                       }
-                      bool is_paused = file_exists(pause_path) || file_exists(EDITING_FILE);
-                      paused.store(is_paused);
-                      int64_t hb = file_mtime(heartbeat_path);
-                      if (hb > 0 && now_ms() - hb > 60000) {
+                      filter.set_bypass(file_exists(editing_path) || file_exists(pause_path));
+
+                      int64_t hb = file_mtime_wall(heartbeat_path);
+                      if (hb > 0 && wall_now_ms() - hb > 60000) {
                           fprintf(stderr, "heartbeat lost, exiting\n");
                           g_running.store(false);
                       }
-                      if (access(APP_BINARY, F_OK) != 0) {
+                      if (access(binary_path.c_str(), F_OK) != 0) {
                           fprintf(stderr, "app gone, exiting\n");
                           g_running.store(false);
                       }
@@ -789,24 +1062,30 @@ jobs:
               close(touch.fd);
               ioctl(ufd, UI_DEV_DESTROY);
               close(ufd);
+              flock(lockfd, LOCK_UN);
+              close(lockfd);
               return 0;
           }
-          CPPEOF
-          grep -n 'install_keylayout' app/src/main/cpp/main.cpp || { echo "main patch failed"; exit 1; }
+          EOF
+          echo "C++ rewritten"
 
-      - name: Add GlobalsManager.kt
+      - name: Rewrite Kotlin (core)
         run: |
           set -e
-          cat > app/src/main/java/com/inputblocker/root/GlobalsManager.kt << 'KTEOF'
-          package com.inputblocker.root
+          rm -rf app/src/main/java
+          mkdir -p app/src/main/java/com/umbratouch/app
+
+          cat > app/src/main/java/com/umbratouch/app/GlobalsManager.kt << 'EOF'
+          package com.umbratouch.app
 
           import android.content.Context
           import java.io.File
+          import java.util.Locale
 
           data class Globals(
               var maxFingers: Int = 0,
-              var minPressure: Float = 0.10f,
-              var maxDuration: Int = 0
+              var minPressure: Float = 0.0f,
+              var minDuration: Int = 0
           )
 
           object GlobalsManager {
@@ -819,25 +1098,375 @@ jobs:
                       val parts = f.readText().trim().split(",")
                       Globals(
                           maxFingers = (parts.getOrNull(0)?.toIntOrNull() ?: 0).coerceIn(0, 4),
-                          minPressure = parts.getOrNull(1)?.toFloatOrNull() ?: 0.10f,
-                          maxDuration = parts.getOrNull(2)?.toIntOrNull() ?: 0
+                          minPressure = parts.getOrNull(1)?.toFloatOrNull() ?: 0.0f,
+                          minDuration = parts.getOrNull(2)?.toIntOrNull() ?: 0
                       )
                   } catch (_: Exception) { Globals() }
               }
 
               fun save(ctx: Context, g: Globals) {
                   g.maxFingers = g.maxFingers.coerceIn(0, 4)
-                  file(ctx).writeText("${g.maxFingers},${g.minPressure},${g.maxDuration}")
+                  file(ctx).writeText(
+                      String.format(Locale.US, "%d,%.2f,%d", g.maxFingers, g.minPressure, g.minDuration)
+                  )
               }
           }
-          KTEOF
-          echo "GlobalsManager added"
+          EOF
 
-      - name: Rewrite DaemonInstaller.kt (multi-ABI + KL asset)
-        run: |
-          set -e
-          cat > app/src/main/java/com/inputblocker/root/DaemonInstaller.kt << 'KTEOF'
-          package com.inputblocker.root
+          cat > app/src/main/java/com/umbratouch/app/Config.kt << 'EOF'
+          package com.umbratouch.app
+
+          import java.io.File
+          import java.util.Locale
+          import kotlin.math.hypot
+
+          data class Region(
+              var type: Int = 0,
+              var x1: Float = 0f, var y1: Float = 0f,
+              var x2: Float = 0f, var y2: Float = 0f,
+              var minPressure: Float = 0f,
+              var minDuration: Int = 0,
+              var isExclude: Boolean = false
+          ) {
+              fun normalize(): Region {
+                  if (x1 > x2) { val t = x1; x1 = x2; x2 = t }
+                  if (y1 > y2) { val t = y1; y1 = y2; y2 = t }
+                  x1 = x1.coerceIn(0f, 1f); x2 = x2.coerceIn(0f, 1f)
+                  y1 = y1.coerceIn(0f, 1f); y2 = y2.coerceIn(0f, 1f)
+                  return this
+              }
+
+              fun contains(x: Float, y: Float): Boolean = when (type) {
+                  0 -> x in x1..x2 && y in y1..y2
+                  1 -> {
+                      val cx = (x1 + x2) / 2f; val cy = (y1 + y2) / 2f
+                      val r = (x2 - x1) / 2f
+                      hypot((x - cx).toDouble(), (y - cy).toDouble()) <= r
+                  }
+                  2 -> {
+                      val cx = (x1 + x2) / 2f; val cy = (y1 + y2) / 2f
+                      val rx = (x2 - x1) / 2f; val ry = (y2 - y1) / 2f
+                      if (rx == 0f || ry == 0f) false
+                      else {
+                          val dx = (x - cx) / rx; val dy = (y - cy) / ry
+                          dx * dx + dy * dy <= 1f
+                      }
+                  }
+                  else -> false
+              }
+
+              fun toLine(): String = String.format(
+                  Locale.US, "%d,%d,%.5f,%.5f,%.5f,%.5f,%.3f,%d",
+                  if (isExclude) 1 else 0, type, x1, y1, x2, y2, minPressure, minDuration
+              )
+
+              companion object {
+                  fun fromLine(line: String): Region? {
+                      val p = line.split(",")
+                      if (p.size < 8) return null
+                      return try {
+                          Region(
+                              isExclude = p[0].trim() != "0",
+                              type = p[1].trim().toInt(),
+                              x1 = p[2].trim().toFloat(),
+                              y1 = p[3].trim().toFloat(),
+                              x2 = p[4].trim().toFloat(),
+                              y2 = p[5].trim().toFloat(),
+                              minPressure = p[6].trim().toFloat(),
+                              minDuration = p[7].trim().toInt()
+                          ).normalize()
+                      } catch (_: Exception) { null }
+                  }
+              }
+          }
+
+          data class Profile(var name: String, var regions: MutableList<Region> = mutableListOf()) {
+              fun save(f: File) {
+                  f.writeText(regions.joinToString("\n") { it.toLine() })
+              }
+              companion object {
+                  fun load(f: File): Profile {
+                      val regs = mutableListOf<Region>()
+                      if (f.exists()) {
+                          try {
+                              f.readLines().forEach { line ->
+                                  if (line.isNotBlank() && !line.startsWith("#"))
+                                      Region.fromLine(line)?.let { regs.add(it) }
+                              }
+                          } catch (_: Exception) { }
+                      }
+                      return Profile(f.nameWithoutExtension, regs)
+                  }
+              }
+          }
+          EOF
+
+          cat > app/src/main/java/com/umbratouch/app/ProfileManager.kt << 'EOF'
+          package com.umbratouch.app
+
+          import android.content.Context
+          import java.io.File
+
+          object ProfileManager {
+              fun profilesDir(ctx: Context): File =
+                  File(ctx.filesDir, "profiles").apply { mkdirs() }
+              fun activeConf(ctx: Context): File = File(ctx.filesDir, "active.conf")
+
+              fun list(ctx: Context): List<String> {
+                  val names = profilesDir(ctx).listFiles { f -> f.name.endsWith(".conf") }
+                      ?.map { it.nameWithoutExtension }?.sorted() ?: emptyList()
+                  return if (names.isEmpty()) listOf("default") else names
+              }
+              fun load(ctx: Context, name: String): Profile =
+                  Profile.load(File(profilesDir(ctx), "$name.conf"))
+              fun save(ctx: Context, profile: Profile) =
+                  profile.save(File(profilesDir(ctx), "${profile.name}.conf"))
+
+              fun ensureDefault(ctx: Context) {
+                  val f = File(profilesDir(ctx), "default.conf")
+                  if (!f.exists()) f.writeText("")
+              }
+
+              fun activate(ctx: Context, name: String) {
+                  ensureDefault(ctx)
+                  val src = File(profilesDir(ctx), "$name.conf")
+                  val dst = activeConf(ctx)
+                  val used: String
+                  if (src.exists()) {
+                      src.copyTo(dst, overwrite = true)
+                      used = name
+                  } else {
+                      val def = File(profilesDir(ctx), "default.conf")
+                      if (def.exists()) def.copyTo(dst, overwrite = true)
+                      else dst.writeText("")
+                      used = "default"
+                  }
+                  ctx.getSharedPreferences("ib", Context.MODE_PRIVATE)
+                      .edit().putString("active_profile", used).apply()
+              }
+          }
+          EOF
+
+          cat > app/src/main/java/com/umbratouch/app/GhostLog.kt << 'EOF'
+          package com.umbratouch.app
+
+          import android.content.Context
+          import java.io.File
+          import java.util.ArrayDeque
+
+          object GhostLog {
+              fun file(ctx: Context): File = File(ctx.filesDir, "blocklog.txt")
+
+              fun read(ctx: Context): List<Pair<Float, Float>> {
+                  val f = file(ctx)
+                  if (!f.exists()) return emptyList()
+                  val lines = ArrayDeque<String>()
+                  try {
+                      f.bufferedReader().use { r ->
+                          while (true) {
+                              val l = r.readLine() ?: break
+                              if (lines.size >= 4000) lines.removeFirst()
+                              lines.add(l)
+                          }
+                      }
+                  } catch (_: Exception) { return emptyList() }
+                  val out = mutableListOf<Pair<Float, Float>>()
+                  for (l in lines) {
+                      val p = l.split(",")
+                      if (p.size == 2) {
+                          try {
+                              out.add(p[0].toFloat() to p[1].toFloat())
+                          } catch (_: Exception) { }
+                      }
+                  }
+                  return out
+              }
+
+              fun clear(ctx: Context) {
+                  try { file(ctx).writeText("") } catch (_: Exception) { }
+              }
+          }
+          EOF
+
+          cat > app/src/main/java/com/umbratouch/app/Dbscan.kt << 'EOF'
+          package com.umbratouch.app
+
+          import kotlin.math.hypot
+
+          object Dbscan {
+              fun cluster(points: List<Pair<Float, Float>>,
+                          eps: Float = 0.03f,
+                          minPts: Int = 3): List<List<Int>> {
+                  val n = points.size
+                  if (n == 0) return emptyList()
+                  val labels = IntArray(n) { -1 }
+                  var clusterId = 0
+                  val clusters = mutableListOf<List<Int>>()
+
+                  fun neighbors(i: Int): List<Int> {
+                      val (xi, yi) = points[i]
+                      val out = mutableListOf<Int>()
+                      for (j in 0 until n) {
+                          val (xj, yj) = points[j]
+                          if (hypot((xi - xj).toDouble(), (yi - yj).toDouble()) <= eps)
+                              out.add(j)
+                      }
+                      return out
+                  }
+
+                  for (i in 0 until n) {
+                      if (labels[i] != -1) continue
+                      val nb = neighbors(i)
+                      if (nb.size < minPts) { labels[i] = 0; continue }
+                      clusterId++
+                      labels[i] = clusterId
+                      val queue = nb.toMutableList()
+                      val members = mutableListOf(i)
+                      var qi = 0
+                      while (qi < queue.size) {
+                          val p = queue[qi++]
+                          if (labels[p] == -1) {
+                              labels[p] = clusterId
+                              members.add(p)
+                              val pnb = neighbors(p)
+                              if (pnb.size >= minPts) queue.addAll(pnb)
+                          } else if (labels[p] == 0) {
+                              labels[p] = clusterId
+                              members.add(p)
+                          }
+                      }
+                      clusters.add(members)
+                  }
+                  return clusters
+              }
+          }
+          EOF
+
+          cat > app/src/main/java/com/umbratouch/app/AdaptiveOptimizer.kt << 'EOF'
+          package com.umbratouch.app
+
+          import android.content.Context
+          import android.os.Handler
+          import android.os.Looper
+
+          object AdaptiveOptimizer {
+              private const val INTERVAL_MS = 30L * 60 * 1000
+              private val handler = Handler(Looper.getMainLooper())
+              private var runnable: Runnable? = null
+
+              fun start(ctx: Context) {
+                  stop()
+                  val r = object : Runnable {
+                      override fun run() {
+                          try { tick(ctx) } catch (_: Throwable) { }
+                          handler.postDelayed(this, INTERVAL_MS)
+                      }
+                  }
+                  runnable = r
+                  handler.postDelayed(r, 30_000)
+              }
+
+              fun stop() {
+                  runnable?.let { handler.removeCallbacks(it) }
+                  runnable = null
+              }
+
+              private fun tick(ctx: Context) {
+                  val ghosts = GhostLog.read(ctx)
+                  if (ghosts.size < 3) return
+
+                  val sample = if (ghosts.size > 800) {
+                      val step = ghosts.size / 800 + 1
+                      ghosts.filterIndexed { i, _ -> i % step == 0 }
+                  } else ghosts
+
+                  val clusters = Dbscan.cluster(sample, 0.03f, 3)
+                  if (clusters.isEmpty()) return
+
+                  val prefs = ctx.getSharedPreferences("ib", Context.MODE_PRIVATE)
+                  val name = prefs.getString("active_profile", "default") ?: "default"
+                  val profile = ProfileManager.load(ctx, name)
+                  var changed = false
+
+                  for (cl in clusters) {
+                      if (profile.regions.size >= 64) break
+                      val pts = cl.map { sample[it] }
+                      if (pts.isEmpty()) continue
+                      val minX = pts.minOfOrNull { it.first } ?: continue
+                      val maxX = pts.maxOfOrNull { it.first } ?: continue
+                      val minY = pts.minOfOrNull { it.second } ?: continue
+                      val maxY = pts.maxOfOrNull { it.second } ?: continue
+                      val cx = (minX + maxX) / 2f
+                      val cy = (minY + maxY) / 2f
+                      val contained = profile.regions.any { !it.isExclude && it.contains(cx, cy) }
+                      if (!contained) {
+                          val pad = 0.02f
+                          profile.regions.add(Region(
+                              type = 0,
+                              x1 = (minX - pad).coerceIn(0f, 1f),
+                              y1 = (minY - pad).coerceIn(0f, 1f),
+                              x2 = (maxX + pad).coerceIn(0f, 1f),
+                              y2 = (maxY + pad).coerceIn(0f, 1f),
+                              minPressure = 0f,
+                              minDuration = 50,
+                              isExclude = false
+                          ).normalize())
+                          changed = true
+                      }
+                  }
+                  if (changed) {
+                      ProfileManager.save(ctx, profile)
+                      ProfileManager.activate(ctx, name)
+                  }
+              }
+          }
+          EOF
+
+          cat > app/src/main/java/com/umbratouch/app/ForegroundAppWatcher.kt << 'EOF'
+          package com.umbratouch.app
+
+          import android.app.usage.UsageStatsManager
+          import android.content.Context
+          import android.os.Handler
+          import android.os.Looper
+
+          class ForegroundAppWatcher(private val ctx: Context) {
+              private val usm = ctx.getSystemService(Context.USAGE_STATS_SERVICE) as UsageStatsManager
+              private val handler = Handler(Looper.getMainLooper())
+              private var lastPkg = ""
+              private var running = false
+
+              private val loop = object : Runnable {
+                  override fun run() {
+                      if (!running) return
+                      try {
+                          val now = System.currentTimeMillis()
+                          val stats = usm.queryUsageStats(UsageStatsManager.INTERVAL_DAILY, now - 8000, now)
+                          val top = stats?.maxByOrNull { it.lastTimeUsed }
+                          val pkg = top?.packageName ?: ""
+                          if (pkg.isNotEmpty() && pkg != lastPkg) {
+                              lastPkg = pkg
+                              ProfileManager.activate(ctx, pkg)
+                          }
+                      } catch (_: Throwable) { }
+                      handler.postDelayed(this, 1500)
+                  }
+              }
+
+              fun start() {
+                  if (running) return
+                  running = true
+                  handler.post(loop)
+              }
+              fun stop() {
+                  running = false
+                  handler.removeCallbacks(loop)
+              }
+          }
+          EOF
+
+          cat > app/src/main/java/com/umbratouch/app/DaemonInstaller.kt << 'EOF'
+          package com.umbratouch.app
 
           import android.content.Context
           import android.os.Build
@@ -845,58 +1474,65 @@ jobs:
 
           object DaemonInstaller {
               const val DAEMON_NAME = "inputblockerd"
-              const val KL_NAME = "InputBlocker_Virtual_Touch.kl"
+              const val KL_NAME = "UmbraTouch_Virtual_Touch.kl"
 
               fun pickAsset(): String {
                   val abis = Build.SUPPORTED_ABIS
-                  return when {
-                      abis.any { it.startsWith("arm64") } -> "inputblockerd-arm64"
-                      abis.any { it.startsWith("armeabi") } -> "inputblockerd-armv7"
-                      else -> "inputblockerd-armv7"
-                  }
+                  return if (abis.any { it.startsWith("arm64") }) "inputblockerd-arm64"
+                  else "inputblockerd-armv7"
               }
+
+              private fun versionCode(ctx: Context): Long = try {
+                  val pi = ctx.packageManager.getPackageInfo(ctx.packageName, 0)
+                  if (Build.VERSION.SDK_INT >= 28) pi.longVersionCode
+                  else {
+                      @Suppress("DEPRECATION")
+                      pi.versionCode.toLong()
+                  }
+              } catch (_: Throwable) { 0 }
 
               fun install(ctx: Context): File {
                   val asset = pickAsset()
                   val dest = File(ctx.filesDir, DAEMON_NAME)
+                  val kl = File(ctx.filesDir, KL_NAME)
                   val marker = File(ctx.filesDir, ".installed")
+                  val stamp = "$asset:${versionCode(ctx)}"
                   val prev = if (marker.exists()) marker.readText().trim() else ""
-                  if (!dest.exists() || dest.length() == 0L || prev != asset) {
+
+                  if (!dest.exists() || dest.length() == 0L || prev != stamp) {
                       ctx.assets.open(asset).use { ins ->
                           dest.outputStream().use { ins.copyTo(it) }
                       }
-                      marker.delete()
-                  }
-                  dest.setExecutable(true, false)
-                  if (!marker.exists()) {
-                      runSu("chmod 755 ${dest.absolutePath}")
-                      marker.writeText(asset)
-                  }
-
-                  try {
-                      val klLocal = File(ctx.filesDir, KL_NAME)
-                      if (!klLocal.exists() || klLocal.length() == 0L) {
+                      try {
                           ctx.assets.open(KL_NAME).use { ins ->
-                              klLocal.outputStream().use { ins.copyTo(it) }
+                              kl.outputStream().use { ins.copyTo(it) }
                           }
-                      }
-                  } catch (_: Throwable) { }
-
+                      } catch (_: Throwable) { }
+                      dest.setExecutable(true, false)
+                      runSu("chmod 755 ${dest.absolutePath}")
+                      marker.writeText(stamp)
+                  } else if (!kl.exists()) {
+                      try {
+                          ctx.assets.open(KL_NAME).use { ins ->
+                              kl.outputStream().use { ins.copyTo(it) }
+                          }
+                      } catch (_: Throwable) { }
+                  }
                   return dest
               }
 
               fun isRunning(ctx: Context): Boolean {
                   val hb = File(ctx.filesDir, "heartbeat")
-                  return hb.exists() && System.currentTimeMillis() - hb.lastModified() < 45_000
+                  return hb.exists() && System.currentTimeMillis() - hb.lastModified() < 45000
               }
 
-              fun runSu(cmd: String): String {
+              fun runSu(cmd: String): String = try {
                   val p = ProcessBuilder("su", "-c", cmd)
                       .redirectErrorStream(true).start()
                   val out = p.inputStream.bufferedReader().readText()
                   p.waitFor()
-                  return out
-              }
+                  out
+              } catch (_: Throwable) { "" }
 
               fun launchDaemon(ctx: Context): Process {
                   val exe = install(ctx)
@@ -905,22 +1541,23 @@ jobs:
                   val pause = File(ctx.filesDir, "pause").absolutePath
                   val hb = File(ctx.filesDir, "heartbeat").absolutePath
                   val dims = File(ctx.filesDir, "native_dims.txt").absolutePath
-                  val cmd = "killall -9 inputblockerd 2>/dev/null; sleep 0.3; exec ${exe.absolutePath} " +
-                            "--config $cfg --log $log --pause $pause --heartbeat $hb --dims $dims"
+                  val appdir = ctx.filesDir.absolutePath
+                  val cmd = "killall -9 inputblockerd 2>/dev/null; sleep 0.2; " +
+                            "exec \"${exe.absolutePath}\" --config \"$cfg\" --log \"$log\" " +
+                            "--pause \"$pause\" --heartbeat \"$hb\" --dims \"$dims\" --appdir \"$appdir\""
                   return ProcessBuilder("su", "-c", cmd)
                       .redirectErrorStream(true).start()
               }
           }
-          KTEOF
-          grep -n 'pickAsset' app/src/main/java/com/inputblocker/root/DaemonInstaller.kt || { echo "installer patch failed"; exit 1; }
+          EOF
 
-      - name: Rewrite FilterService.kt
-        run: |
-          set -e
-          cat > app/src/main/java/com/inputblocker/root/FilterService.kt << 'KTEOF'
-          package com.inputblocker.root
+          cat > app/src/main/java/com/umbratouch/app/FilterService.kt << 'EOF'
+          package com.umbratouch.app
 
-          import android.app.*
+          import android.app.Notification
+          import android.app.NotificationChannel
+          import android.app.NotificationManager
+          import android.app.Service
           import android.content.Intent
           import android.os.Build
           import android.os.IBinder
@@ -931,24 +1568,28 @@ jobs:
               private var proc: Process? = null
               private var hbThread: Thread? = null
               private var watcher: ForegroundAppWatcher? = null
-              private var running = false
+              @Volatile private var running = false
 
               override fun onBind(intent: Intent?): IBinder? = null
 
               override fun onCreate() {
                   super.onCreate()
                   createChannel()
+                  try { File(filesDir, "editing").delete() } catch (_: Throwable) { }
                   ProfileManager.ensureDefault(this)
-                  if (!ProfileManager.activeConf(this).exists())
-                      ProfileManager.activate(this, "default")
-                  try { DaemonInstaller.install(this) } catch (_: Throwable) { }
+                  try {
+                      if (!ProfileManager.activeConf(this).exists())
+                          ProfileManager.activate(this, "default")
+                  } catch (_: Throwable) { }
                   watcher = ForegroundAppWatcher(this).also { it.start() }
                   AdaptiveOptimizer.start(this)
               }
 
               override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
                   if (intent?.action == "STOP") {
-                      stopFilter(); stopSelf(); return START_NOT_STICKY
+                      stopFilter()
+                      stopSelf()
+                      return START_NOT_STICKY
                   }
                   if (!running) startFilter()
                   return START_STICKY
@@ -956,25 +1597,35 @@ jobs:
 
               private fun startFilter() {
                   running = true
-                  startForeground(1, notification("Filtering active — Home×3 to pause"))
-                  if (!DaemonInstaller.isRunning(this)) {
-                      Thread {
-                          try {
-                              proc = DaemonInstaller.launchDaemon(this)
-                              proc!!.inputStream.bufferedReader().forEachLine { }
-                          } catch (e: Exception) {
-                              running = false; stopSelf()
+                  try {
+                      startForeground(1, notification("Filtering active — Home x3 stops"))
+                  } catch (_: Throwable) { }
+
+                  Thread {
+                      try {
+                          proc = DaemonInstaller.launchDaemon(this)
+                          proc?.waitFor()
+                          if (running) {
+                              running = false
+                              stopSelf()
                           }
-                      }.start()
-                  }
+                      } catch (_: Throwable) {
+                          running = false
+                          stopSelf()
+                      }
+                  }.start()
+
                   hbThread = Thread {
                       val hb = File(filesDir, "heartbeat")
                       while (running) {
                           try {
                               hb.writeText(System.currentTimeMillis().toString())
-                              Thread.sleep(30_000)
-                          } catch (_: InterruptedException) { break }
-                          catch (_: Exception) { }
+                              Thread.sleep(15000)
+                          } catch (_: InterruptedException) {
+                              break
+                          } catch (_: Exception) {
+                              try { Thread.sleep(15000) } catch (_: InterruptedException) { break }
+                          }
                       }
                   }.also { it.start() }
               }
@@ -982,261 +1633,341 @@ jobs:
               private fun stopFilter() {
                   running = false
                   hbThread?.interrupt()
-                  proc?.destroy()
+                  try { DaemonInstaller.runSu("pkill -f inputblockerd") } catch (_: Throwable) { }
                   proc = null
                   watcher?.stop()
                   AdaptiveOptimizer.stop()
-                  try { DaemonInstaller.runSu("pkill -f inputblockerd") } catch (_: Exception) {}
               }
 
-              override fun onDestroy() { stopFilter(); super.onDestroy() }
+              override fun onDestroy() {
+                  stopFilter()
+                  super.onDestroy()
+              }
 
               private fun createChannel() {
                   if (Build.VERSION.SDK_INT >= 26) {
                       val ch = NotificationChannel(
-                          "ib", "Ghostblock", NotificationManager.IMPORTANCE_LOW)
+                          "ut", "UmbraTouch", NotificationManager.IMPORTANCE_LOW
+                      )
                       (getSystemService(NOTIFICATION_SERVICE) as NotificationManager)
                           .createNotificationChannel(ch)
                   }
               }
 
               private fun notification(text: String): Notification =
-                  NotificationCompat.Builder(this, "ib")
-                      .setContentTitle("Ghostblock")
+                  NotificationCompat.Builder(this, "ut")
+                      .setContentTitle("UmbraTouch")
                       .setContentText(text)
                       .setSmallIcon(android.R.drawable.ic_lock_idle_lock)
                       .setOngoing(true)
                       .build()
           }
-          KTEOF
-          echo "FilterService rewritten"
+          EOF
 
-      - name: Patch region editor layout
+          cat > app/src/main/java/com/umbratouch/app/BootReceiver.kt << 'EOF'
+          package com.umbratouch.app
+
+          import android.app.NotificationChannel
+          import android.app.NotificationManager
+          import android.app.PendingIntent
+          import android.content.BroadcastReceiver
+          import android.content.Context
+          import android.content.Intent
+          import android.os.Build
+          import androidx.core.app.NotificationCompat
+
+          class BootReceiver : BroadcastReceiver() {
+              override fun onReceive(context: Context, intent: Intent?) {
+                  try {
+                      val prefs = context.getSharedPreferences("ib", Context.MODE_PRIVATE)
+                      if (!prefs.getBoolean("boot_start", false)) return
+
+                      val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+                      if (Build.VERSION.SDK_INT >= 26) {
+                          nm.createNotificationChannel(
+                              NotificationChannel("ut_boot", "UmbraTouch boot", NotificationManager.IMPORTANCE_DEFAULT)
+                          )
+                      }
+
+                      val pi = PendingIntent.getActivity(
+                          context, 0,
+                          Intent(context, MainActivity::class.java),
+                          PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+                      )
+
+                      val n = NotificationCompat.Builder(context, "ut_boot")
+                          .setContentTitle("UmbraTouch")
+                          .setContentText("Tap to open and start filtering")
+                          .setSmallIcon(android.R.drawable.ic_lock_idle_lock)
+                          .setContentIntent(pi)
+                          .setAutoCancel(true)
+                          .build()
+
+                      nm.notify(2, n)
+                  } catch (_: Throwable) { }
+              }
+          }
+          EOF
+          echo "Kotlin core rewritten"
+
+      - name: Rewrite Kotlin (UI)
         run: |
           set -e
-          cat > app/src/main/res/layout/activity_region_editor.xml << 'XMLEOF'
-          <?xml version="1.0" encoding="utf-8"?>
-          <FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
-              android:layout_width="match_parent"
-              android:layout_height="match_parent">
+          cat > app/src/main/java/com/umbratouch/app/MainActivity.kt << 'EOF'
+          package com.umbratouch.app
 
-              <com.inputblocker.root.RegionEditorView
-                  android:id="@+id/editor_view"
-                  android:layout_width="match_parent"
-                  android:layout_height="match_parent"/>
-
-              <LinearLayout
-                  android:id="@+id/control_bar"
-                  android:orientation="vertical"
-                  android:layout_width="match_parent"
-                  android:layout_height="wrap_content"
-                  android:layout_gravity="bottom"
-                  android:background="#99000000"
-                  android:padding="4dp">
-
-                  <LinearLayout
-                      android:orientation="horizontal"
-                      android:layout_width="match_parent"
-                      android:layout_height="wrap_content"
-                      android:gravity="center_vertical">
-                      <TextView
-                          android:layout_width="wrap_content"
-                          android:layout_height="wrap_content"
-                          android:text="P:"
-                          android:textColor="#FFFFFF"/>
-                      <SeekBar
-                          android:id="@+id/pressure_seek"
-                          android:layout_width="0dp"
-                          android:layout_weight="1"
-                          android:layout_height="wrap_content"
-                          android:max="100"/>
-                      <TextView
-                          android:id="@+id/pressure_val"
-                          android:layout_width="wrap_content"
-                          android:layout_height="wrap_content"
-                          android:text="0.00"
-                          android:textColor="#FFFFFF"
-                          android:minWidth="44dp"
-                          android:gravity="end"/>
-                  </LinearLayout>
-
-                  <LinearLayout
-                      android:orientation="horizontal"
-                      android:layout_width="match_parent"
-                      android:layout_height="wrap_content"
-                      android:gravity="center_vertical">
-                      <TextView
-                          android:layout_width="wrap_content"
-                          android:layout_height="wrap_content"
-                          android:text="Dur(ms):"
-                          android:textColor="#FFFFFF"/>
-                      <EditText
-                          android:id="@+id/duration_edit"
-                          android:layout_width="0dp"
-                          android:layout_weight="1"
-                          android:layout_height="wrap_content"
-                          android:inputType="number"
-                          android:hint="0 = off"
-                          android:textColor="#FFFFFF"
-                          android:textColorHint="#AAAAAA"/>
-                  </LinearLayout>
-
-                  <LinearLayout
-                      android:orientation="horizontal"
-                      android:layout_width="match_parent"
-                      android:layout_height="wrap_content">
-                      <Spinner android:id="@+id/type_spinner"
-                          android:layout_width="0dp" android:layout_weight="1"
-                          android:layout_height="wrap_content"/>
-                      <CheckBox android:id="@+id/exclude_check"
-                          android:layout_width="wrap_content"
-                          android:layout_height="wrap_content"
-                          android:text="Exclude"/>
-                      <Button android:id="@+id/add_center"
-                          android:layout_width="wrap_content"
-                          android:layout_height="wrap_content"
-                          android:text="Add"/>
-                      <Button android:id="@+id/delete"
-                          android:layout_width="wrap_content"
-                          android:layout_height="wrap_content"
-                          android:text="Del"/>
-                      <Button android:id="@+id/save"
-                          android:layout_width="wrap_content"
-                          android:layout_height="wrap_content"
-                          android:text="Save"/>
-                  </LinearLayout>
-              </LinearLayout>
-          </FrameLayout>
-          XMLEOF
-          echo "layout replaced"
-
-      - name: Rewrite RegionEditorActivity.kt
-        run: |
-          set -e
-          cat > app/src/main/java/com/inputblocker/root/RegionEditorActivity.kt << 'KTEOF'
-          package com.inputblocker.root
-
+          import android.Manifest
+          import android.app.AppOpsManager
+          import android.content.Context
+          import android.content.Intent
+          import android.os.Build
           import android.os.Bundle
-          import android.view.WindowManager
-          import android.widget.*
+          import android.os.Handler
+          import android.os.Looper
+          import android.provider.Settings
+          import android.text.Editable
+          import android.text.TextWatcher
+          import android.widget.Button
+          import android.widget.CheckBox
+          import android.widget.EditText
+          import android.widget.RadioGroup
+          import android.widget.SeekBar
+          import android.widget.TextView
+          import android.widget.Toast
           import androidx.appcompat.app.AppCompatActivity
+          import androidx.core.content.ContextCompat
           import java.io.File
 
-          class RegionEditorActivity : AppCompatActivity() {
-              private lateinit var view: RegionEditorView
-              private var profileName = "default"
-              private var profile = Profile("default")
+          class MainActivity : AppCompatActivity() {
+              private lateinit var statusView: TextView
+              private lateinit var toggleBtn: Button
+              private lateinit var bootCheck: CheckBox
+              private val handler = Handler(Looper.getMainLooper())
 
-              override fun onResume() {
-                  super.onResume()
-                  File(filesDir, "editing").writeText("1")
-              }
-
-              override fun onPause() {
-                  super.onPause()
-                  File(filesDir, "editing").delete()
+              private val ticker = object : Runnable {
+                  override fun run() {
+                      updateStatus()
+                      handler.postDelayed(this, 2000)
+                  }
               }
 
               override fun onCreate(savedInstanceState: Bundle?) {
                   super.onCreate(savedInstanceState)
-                  window.addFlags(WindowManager.LayoutParams.FLAG_FULLSCREEN)
-                  setContentView(R.layout.activity_region_editor)
+                  setContentView(R.layout.activity_main)
 
-                  profileName = intent.getStringExtra("profile") ?: "default"
-                  profile = ProfileManager.load(this, profileName)
+                  statusView = findViewById(R.id.status)
+                  toggleBtn = findViewById(R.id.toggle)
+                  bootCheck = findViewById(R.id.boot_check)
 
-                  view = findViewById(R.id.editor_view)
-                  view.regions = profile.regions
-                  view.onChange = {
-                      profile.regions = view.regions
-                      ProfileManager.save(this, profile)
+                  if (Build.VERSION.SDK_INT >= 33) {
+                      requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 1)
+                  }
+                  ensureUsageAccess()
+
+                  val prefs = getSharedPreferences("ib", Context.MODE_PRIVATE)
+                  bootCheck.isChecked = prefs.getBoolean("boot_start", false)
+                  bootCheck.setOnCheckedChangeListener { _, isChecked ->
+                      prefs.edit().putBoolean("boot_start", isChecked).apply()
                   }
 
-                  val pressureSeek = findViewById<SeekBar>(R.id.pressure_seek)
-                  val pressureVal = findViewById<TextView>(R.id.pressure_val)
-                  val durationEdit = findViewById<EditText>(R.id.duration_edit)
-
-                  fun refreshThresholds() {
-                      val idx = view.selected
-                      if (idx in profile.regions.indices) {
-                          val r = profile.regions[idx]
-                          pressureSeek.progress = (r.minPressure * 100f).toInt().coerceIn(0, 100)
-                          pressureVal.text = "%.2f".format(r.minPressure)
-                          if (durationEdit.text.toString() != r.maxDuration.toString()) {
-                              durationEdit.setText(r.maxDuration.toString())
-                          }
+                  toggleBtn.setOnClickListener {
+                      if (DaemonInstaller.isRunning(this)) {
+                          try {
+                              startService(Intent(this, FilterService::class.java).setAction("STOP"))
+                          } catch (_: Throwable) { }
                       } else {
-                          pressureVal.text = "-"
+                          val i = Intent(this, FilterService::class.java)
+                          try {
+                              if (Build.VERSION.SDK_INT >= 26)
+                                  ContextCompat.startForegroundService(this, i)
+                              else startService(i)
+                          } catch (_: Throwable) { }
                       }
+                      handler.postDelayed({ updateStatus() }, 800)
                   }
 
-                  view.onSelectionChanged = { refreshThresholds() }
+                  findViewById<Button>(R.id.profiles).setOnClickListener {
+                      startActivity(Intent(this, ProfileActivity::class.java))
+                  }
+                  findViewById<Button>(R.id.editor).setOnClickListener {
+                      startActivity(Intent(this, RegionEditorActivity::class.java))
+                  }
+                  findViewById<Button>(R.id.log).setOnClickListener {
+                      startActivity(Intent(this, GhostLogActivity::class.java))
+                  }
 
-                  pressureSeek.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                  setupGlobalsUI()
+                  updateStatus()
+              }
+
+              private fun setupGlobalsUI() {
+                  val mfGroup = findViewById<RadioGroup>(R.id.max_fingers_group)
+                  val pSeek = findViewById<SeekBar>(R.id.global_pressure_seek)
+                  val pVal = findViewById<TextView>(R.id.global_pressure_val)
+                  val durEdit = findViewById<EditText>(R.id.global_duration_edit)
+
+                  val mfMap = mapOf(
+                      R.id.mf_off to 0, R.id.mf_1 to 1, R.id.mf_2 to 2,
+                      R.id.mf_3 to 3, R.id.mf_4 to 4
+                  )
+                  val rev = mapOf(
+                      0 to R.id.mf_off, 1 to R.id.mf_1, 2 to R.id.mf_2,
+                      3 to R.id.mf_3, 4 to R.id.mf_4
+                  )
+
+                  fun refresh() {
+                      val g = GlobalsManager.load(this)
+                      mfGroup.check(rev[g.maxFingers.coerceIn(0, 4)] ?: R.id.mf_off)
+                      pSeek.progress = (g.minPressure * 100f).toInt().coerceIn(0, 100)
+                      pVal.text = "%.2f".format(g.minPressure)
+                      if (durEdit.text.toString() != g.minDuration.toString())
+                          durEdit.setText(g.minDuration.toString())
+                  }
+                  refresh()
+
+                  mfGroup.setOnCheckedChangeListener { _, id ->
+                      val v = mfMap[id] ?: return@setOnCheckedChangeListener
+                      val g = GlobalsManager.load(this)
+                      g.maxFingers = v
+                      GlobalsManager.save(this, g)
+                  }
+
+                  pSeek.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
                       override fun onProgressChanged(sb: SeekBar?, p: Int, fromUser: Boolean) {
                           if (!fromUser) return
-                          val idx = view.selected
-                          if (idx in profile.regions.indices) {
-                              profile.regions[idx].minPressure = p / 100f
-                              pressureVal.text = "%.2f".format(p / 100f)
-                              view.invalidate()
-                              ProfileManager.save(this@RegionEditorActivity, profile)
-                          }
+                          val g = GlobalsManager.load(this@MainActivity)
+                          g.minPressure = p / 100f
+                          GlobalsManager.save(this@MainActivity, g)
+                          pVal.text = "%.2f".format(p / 100f)
                       }
-                      override fun onStartTrackingTouch(sb: SeekBar?) {}
-                      override fun onStopTrackingTouch(sb: SeekBar?) {}
+                      override fun onStartTrackingTouch(sb: SeekBar?) { }
+                      override fun onStopTrackingTouch(sb: SeekBar?) { }
                   })
 
-                  durationEdit.addTextChangedListener(object : android.text.TextWatcher {
-                      override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
-                      override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
-                      override fun afterTextChanged(s: android.text.Editable?) {
-                          val idx = view.selected
-                          if (idx in profile.regions.indices) {
-                              val v = s?.toString()?.toIntOrNull() ?: 0
-                              profile.regions[idx].maxDuration = v
-                              ProfileManager.save(this@RegionEditorActivity, profile)
-                          }
+                  durEdit.addTextChangedListener(object : TextWatcher {
+                      override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) { }
+                      override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) { }
+                      override fun afterTextChanged(s: Editable?) {
+                          val g = GlobalsManager.load(this@MainActivity)
+                          g.minDuration = s?.toString()?.toIntOrNull() ?: 0
+                          GlobalsManager.save(this@MainActivity, g)
                       }
                   })
+              }
 
-                  refreshThresholds()
+              override fun onResume() {
+                  super.onResume()
+                  handler.post(ticker)
+              }
 
-                  findViewById<Spinner>(R.id.type_spinner).adapter =
-                      ArrayAdapter(this, android.R.layout.simple_spinner_dropdown_item,
-                          listOf("Rectangle", "Circle", "Ellipse"))
+              override fun onPause() {
+                  super.onPause()
+                  handler.removeCallbacks(ticker)
+              }
 
-                  findViewById<Button>(R.id.add_center).setOnClickListener {
-                      val type = findViewById<Spinner>(R.id.type_spinner).selectedItemPosition
-                      val excl = findViewById<CheckBox>(R.id.exclude_check).isChecked
-                      view.addAtCenter(type, excl)
+              private fun updateStatus() {
+                  val paused = File(filesDir, "pause").exists()
+                  val editing = File(filesDir, "editing").exists()
+                  val alive = DaemonInstaller.isRunning(this)
+                  statusView.text = when {
+                      !alive -> "Stopped"
+                      editing -> "Running — EDITOR open (bypass)"
+                      paused -> "Running — bypass file present"
+                      else -> "Running — filtering"
                   }
-                  findViewById<Button>(R.id.delete).setOnClickListener { view.deleteSelected() }
-                  findViewById<Button>(R.id.save).setOnClickListener {
-                      profile.regions = view.regions
-                      ProfileManager.save(this, profile)
-                      ProfileManager.activate(this, profileName)
-                      Toast.makeText(this, "Saved", Toast.LENGTH_SHORT).show()
-                      finish()
+                  toggleBtn.text = if (alive) "Stop" else "Start"
+              }
+
+              private fun ensureUsageAccess() {
+                  val appOps = getSystemService(Context.APP_OPS_SERVICE) as AppOpsManager
+                  val mode = if (Build.VERSION.SDK_INT >= 29) {
+                      appOps.unsafeCheckOpNoThrow(
+                          AppOpsManager.OPSTR_GET_USAGE_STATS,
+                          android.os.Process.myUid(), packageName
+                      )
+                  } else {
+                      @Suppress("DEPRECATION")
+                      appOps.checkOpNoThrow(
+                          AppOpsManager.OPSTR_GET_USAGE_STATS,
+                          android.os.Process.myUid(), packageName
+                      )
+                  }
+                  if (mode != AppOpsManager.MODE_ALLOWED) {
+                      Toast.makeText(this, "Grant Usage Access for per-app profiles", Toast.LENGTH_LONG).show()
+                      try {
+                          startActivity(Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS))
+                      } catch (_: Throwable) { }
                   }
               }
           }
-          KTEOF
-          echo "RegionEditorActivity rewritten"
+          EOF
 
-      - name: Rewrite RegionEditorView.kt
-        run: |
-          set -e
-          cat > app/src/main/java/com/inputblocker/root/RegionEditorView.kt << 'KTEOF'
-          package com.inputblocker.root
+          cat > app/src/main/java/com/umbratouch/app/ProfileActivity.kt << 'EOF'
+          package com.umbratouch.app
+
+          import android.content.Intent
+          import android.os.Bundle
+          import android.widget.ArrayAdapter
+          import android.widget.Button
+          import android.widget.EditText
+          import android.widget.ListView
+          import androidx.appcompat.app.AppCompatActivity
+
+          class ProfileActivity : AppCompatActivity() {
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  setContentView(R.layout.activity_profile)
+
+                  val list = findViewById<ListView>(R.id.profile_list)
+                  val input = findViewById<EditText>(R.id.new_name)
+                  refresh(list)
+
+                  findViewById<Button>(R.id.add).setOnClickListener {
+                      val name = input.text.toString().trim()
+                      if (name.isNotEmpty()) {
+                          ProfileManager.save(this, Profile(name))
+                          refresh(list)
+                          input.text.clear()
+                      }
+                  }
+                  list.setOnItemClickListener { _, _, pos, _ ->
+                      val names = ProfileManager.list(this)
+                      if (pos in names.indices) {
+                          startActivity(
+                              Intent(this, RegionEditorActivity::class.java)
+                                  .putExtra("profile", names[pos])
+                          )
+                      }
+                  }
+              }
+
+              override fun onResume() {
+                  super.onResume()
+                  refresh(findViewById(R.id.profile_list))
+              }
+
+              private fun refresh(list: ListView) {
+                  list.adapter = ArrayAdapter(
+                      this, android.R.layout.simple_list_item_1, ProfileManager.list(this)
+                  )
+              }
+          }
+          EOF
+
+          cat > app/src/main/java/com/umbratouch/app/RegionEditorView.kt << 'EOF'
+          package com.umbratouch.app
 
           import android.content.Context
-          import android.graphics.*
+          import android.graphics.Canvas
+          import android.graphics.Color
+          import android.graphics.Paint
+          import android.graphics.RectF
           import android.util.AttributeSet
           import android.view.MotionEvent
           import android.view.Surface
           import android.view.View
           import android.view.WindowManager
+          import kotlin.math.abs
 
           class RegionEditorView(context: Context, attrs: AttributeSet?) : View(context, attrs) {
 
@@ -1271,7 +2002,7 @@ jobs:
 
               private fun refreshRotation() {
                   val d = if (android.os.Build.VERSION.SDK_INT >= 30) display
-                          else (context.getSystemService(Context.WINDOW_SERVICE) as WindowManager).defaultDisplay
+                  else (context.getSystemService(Context.WINDOW_SERVICE) as WindowManager).defaultDisplay
                   rotation = d?.rotation ?: Surface.ROTATION_0
               }
 
@@ -1318,14 +2049,12 @@ jobs:
                           }
                       }
                       if (i == selected) {
-                          canvas.drawRect(
-                              rect.left - 4, rect.top - 4,
-                              rect.right + 4, rect.bottom + 4, paintSelected)
+                          canvas.drawRect(rect.left - 4, rect.top - 4, rect.right + 4, rect.bottom + 4, paintSelected)
                           val hs = 28f
-                          canvas.drawRect(rect.left - hs/2, rect.top - hs/2, rect.left + hs/2, rect.top + hs/2, paintHandle)
-                          canvas.drawRect(rect.right - hs/2, rect.top - hs/2, rect.right + hs/2, rect.top + hs/2, paintHandle)
-                          canvas.drawRect(rect.left - hs/2, rect.bottom - hs/2, rect.left + hs/2, rect.bottom + hs/2, paintHandle)
-                          canvas.drawRect(rect.right - hs/2, rect.bottom - hs/2, rect.right + hs/2, rect.bottom + hs/2, paintHandle)
+                          canvas.drawRect(rect.left - hs / 2, rect.top - hs / 2, rect.left + hs / 2, rect.top + hs / 2, paintHandle)
+                          canvas.drawRect(rect.right - hs / 2, rect.top - hs / 2, rect.right + hs / 2, rect.top + hs / 2, paintHandle)
+                          canvas.drawRect(rect.left - hs / 2, rect.bottom - hs / 2, rect.left + hs / 2, rect.bottom + hs / 2, paintHandle)
+                          canvas.drawRect(rect.right - hs / 2, rect.bottom - hs / 2, rect.right + hs / 2, rect.bottom + hs / 2, paintHandle)
                       }
                   }
               }
@@ -1350,8 +2079,7 @@ jobs:
                               val cornersY = floatArrayOf(cys[0], cys[0], cys[1], cys[1])
                               val tol = 55f
                               for (ci in 0 until 4) {
-                                  if (kotlin.math.abs(ev.x - cornersX[ci]) < tol &&
-                                      kotlin.math.abs(ev.y - cornersY[ci]) < tol) {
+                                  if (abs(ev.x - cornersX[ci]) < tol && abs(ev.y - cornersY[ci]) < tol) {
                                       resizing = true
                                       resizeCorner = ci
                                       invalidate()
@@ -1361,7 +2089,8 @@ jobs:
                           }
                           selected = regions.indexOfLast { it.contains(nnx, nny) }
                           onSelectionChanged?.invoke()
-                          lastSx = snx; lastSy = sny
+                          lastSx = snx
+                          lastSy = sny
                           dragging = selected >= 0
                           invalidate()
                           return true
@@ -1391,6 +2120,7 @@ jobs:
                                   r.y1 = r.y1.coerceIn(0f, 1f)
                                   r.y2 = r.y2.coerceIn(0f, 1f)
                               }
+                              r.normalize()
                               invalidate()
                               onChange?.invoke()
                               return true
@@ -1410,7 +2140,9 @@ jobs:
                               if (ny1 < 0f) { ny2 -= ny1; ny1 = 0f }
                               if (ny2 > 1f) { ny1 -= (ny2 - 1f); ny2 = 1f }
                               r.y1 = maxOf(0f, ny1); r.y2 = minOf(1f, ny2)
-                              lastSx = snx; lastSy = sny
+                              r.normalize()
+                              lastSx = snx
+                              lastSy = sny
                               invalidate()
                               onChange?.invoke()
                           }
@@ -1429,16 +2161,18 @@ jobs:
               fun addAtCenter(type: Int, exclude: Boolean) {
                   refreshRotation()
                   val (nnx, nny) = s2n(0.5f, 0.5f)
-                  val w = 0.15f; val h = 0.10f
+                  val w = 0.15f
+                  val h = 0.10f
                   regions.add(Region(
                       type = type,
                       x1 = maxOf(0f, nnx - w / 2),
                       y1 = maxOf(0f, nny - h / 2),
                       x2 = minOf(1f, nnx + w / 2),
                       y2 = minOf(1f, nny + h / 2),
-                      minPressure = 0.10f,
-                      maxDuration = 0,
-                      isExclude = exclude))
+                      minPressure = 0f,
+                      minDuration = 50,
+                      isExclude = exclude
+                  ).normalize())
                   selected = regions.size - 1
                   invalidate()
                   onChange?.invoke()
@@ -1455,241 +2189,200 @@ jobs:
                   }
               }
           }
-          KTEOF
-          echo "RegionEditorView rewritten"
+          EOF
 
-      - name: Rewrite BootReceiver.kt
-        run: |
-          set -e
-          cat > app/src/main/java/com/inputblocker/root/BootReceiver.kt << 'KTEOF'
-          package com.inputblocker.root
+          cat > app/src/main/java/com/umbratouch/app/RegionEditorActivity.kt << 'EOF'
+          package com.umbratouch.app
 
-          import android.app.NotificationChannel
-          import android.app.NotificationManager
-          import android.app.PendingIntent
-          import android.content.BroadcastReceiver
-          import android.content.Context
-          import android.content.Intent
-          import android.os.Build
-          import androidx.core.app.NotificationCompat
-
-          class BootReceiver : BroadcastReceiver() {
-              override fun onReceive(context: Context, intent: Intent?) {
-                  try {
-                      val prefs = context.getSharedPreferences("ib", Context.MODE_PRIVATE)
-                      if (!prefs.getBoolean("boot_start", false)) return
-
-                      val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-                      if (Build.VERSION.SDK_INT >= 26) {
-                          nm.createNotificationChannel(
-                              NotificationChannel("ib_boot", "Ghostblock boot", NotificationManager.IMPORTANCE_DEFAULT)
-                          )
-                      }
-
-                      val pi = PendingIntent.getActivity(
-                          context, 0,
-                          Intent(context, MainActivity::class.java),
-                          PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-                      )
-
-                      val n = NotificationCompat.Builder(context, "ib_boot")
-                          .setContentTitle("Ghostblock")
-                          .setContentText("Tap to open and start filtering")
-                          .setSmallIcon(android.R.drawable.ic_lock_idle_lock)
-                          .setContentIntent(pi)
-                          .setAutoCancel(true)
-                          .build()
-
-                      nm.notify(2, n)
-                  } catch (_: Throwable) {
-                  }
-              }
-          }
-          KTEOF
-          echo "BootReceiver rewritten"
-
-      - name: Rewrite MainActivity.kt (API 26+ guard)
-        run: |
-          set -e
-          cat > app/src/main/java/com/inputblocker/root/MainActivity.kt << 'KTEOF'
-          package com.inputblocker.root
-
-          import android.Manifest
-          import android.app.AppOpsManager
-          import android.content.Context
-          import android.content.Intent
-          import android.os.Build
           import android.os.Bundle
-          import android.provider.Settings
           import android.text.Editable
           import android.text.TextWatcher
+          import android.view.WindowManager
+          import android.widget.ArrayAdapter
           import android.widget.Button
           import android.widget.CheckBox
           import android.widget.EditText
-          import android.widget.RadioGroup
           import android.widget.SeekBar
+          import android.widget.Spinner
           import android.widget.TextView
           import android.widget.Toast
           import androidx.appcompat.app.AppCompatActivity
           import java.io.File
 
-          class MainActivity : AppCompatActivity() {
-
-              private lateinit var statusView: TextView
-              private lateinit var toggleBtn: Button
-              private lateinit var bootCheck: CheckBox
-              private var running = false
-
-              override fun onCreate(savedInstanceState: Bundle?) {
-                  super.onCreate(savedInstanceState)
-                  setContentView(R.layout.activity_main)
-
-                  statusView = findViewById(R.id.status)
-                  toggleBtn = findViewById(R.id.toggle)
-                  bootCheck = findViewById(R.id.boot_check)
-
-                  if (Build.VERSION.SDK_INT >= 33) {
-                      requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 1)
-                  }
-                  ensureUsageAccess()
-
-                  val prefs = getSharedPreferences("ib", Context.MODE_PRIVATE)
-                  bootCheck.isChecked = prefs.getBoolean("boot_start", false)
-                  bootCheck.setOnCheckedChangeListener { _, isChecked ->
-                      prefs.edit().putBoolean("boot_start", isChecked).apply()
-                  }
-
-                  toggleBtn.setOnClickListener {
-                      if (running) {
-                          startService(Intent(this, FilterService::class.java).setAction("STOP"))
-                          running = false
-                      } else {
-                          startService(Intent(this, FilterService::class.java))
-                          running = true
-                      }
-                      updateStatus()
-                  }
-
-                  findViewById<Button>(R.id.profiles).setOnClickListener {
-                      startActivity(Intent(this, ProfileActivity::class.java))
-                  }
-                  findViewById<Button>(R.id.editor).setOnClickListener {
-                      startActivity(Intent(this, RegionEditorActivity::class.java))
-                  }
-                  findViewById<Button>(R.id.log).setOnClickListener {
-                      startActivity(Intent(this, GhostLogActivity::class.java))
-                  }
-
-                  setupGlobalsUI()
-                  updateStatus()
-              }
-
-              private fun setupGlobalsUI() {
-                  val mfGroup = findViewById<RadioGroup>(R.id.max_fingers_group)
-                  val globalPressureSeek = findViewById<SeekBar>(R.id.global_pressure_seek)
-                  val globalPressureVal = findViewById<TextView>(R.id.global_pressure_val)
-                  val globalDurationEdit = findViewById<EditText>(R.id.global_duration_edit)
-
-                  val mfMap = mapOf(
-                      R.id.mf_off to 0, R.id.mf_1 to 1, R.id.mf_2 to 2,
-                      R.id.mf_3 to 3, R.id.mf_4 to 4
-                  )
-                  val reverseMap = mapOf(
-                      0 to R.id.mf_off, 1 to R.id.mf_1, 2 to R.id.mf_2,
-                      3 to R.id.mf_3, 4 to R.id.mf_4
-                  )
-
-                  fun refreshGlobals() {
-                      val g = GlobalsManager.load(this)
-                      val id = reverseMap[g.maxFingers.coerceIn(0, 4)] ?: R.id.mf_off
-                      mfGroup.check(id)
-                      globalPressureSeek.progress = (g.minPressure * 100f).toInt().coerceIn(0, 100)
-                      globalPressureVal.text = "%.2f".format(g.minPressure)
-                      if (globalDurationEdit.text.toString() != g.maxDuration.toString()) {
-                          globalDurationEdit.setText(g.maxDuration.toString())
-                      }
-                  }
-                  refreshGlobals()
-
-                  mfGroup.setOnCheckedChangeListener { _, id ->
-                      val v = mfMap[id] ?: return@setOnCheckedChangeListener
-                      val g = GlobalsManager.load(this@MainActivity)
-                      g.maxFingers = v
-                      GlobalsManager.save(this@MainActivity, g)
-                  }
-
-                  globalPressureSeek.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
-                      override fun onProgressChanged(sb: SeekBar?, p: Int, fromUser: Boolean) {
-                          if (!fromUser) return
-                          val g = GlobalsManager.load(this@MainActivity)
-                          g.minPressure = p / 100f
-                          GlobalsManager.save(this@MainActivity, g)
-                          globalPressureVal.text = "%.2f".format(p / 100f)
-                      }
-                      override fun onStartTrackingTouch(sb: SeekBar?) {}
-                      override fun onStopTrackingTouch(sb: SeekBar?) {}
-                  })
-
-                  globalDurationEdit.addTextChangedListener(object : TextWatcher {
-                      override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
-                      override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
-                      override fun afterTextChanged(s: Editable?) {
-                          val g = GlobalsManager.load(this@MainActivity)
-                          g.maxDuration = s?.toString()?.toIntOrNull() ?: 0
-                          GlobalsManager.save(this@MainActivity, g)
-                      }
-                  })
-              }
+          class RegionEditorActivity : AppCompatActivity() {
+              private lateinit var view: RegionEditorView
+              private var profileName = "default"
+              private var profile = Profile("default")
 
               override fun onResume() {
                   super.onResume()
-                  val hb = File(filesDir, "heartbeat")
-                  val alive = hb.exists() && System.currentTimeMillis() - hb.lastModified() < 60_000
-                  if (alive && !running) running = true
-                  updateStatus()
+                  try { File(filesDir, "editing").writeText("1") } catch (_: Throwable) { }
               }
 
-              private fun updateStatus() {
-                  val paused = File(filesDir, "pause").exists()
-                  val editing = File(filesDir, "editing").exists()
-                  val hb = File(filesDir, "heartbeat")
-                  val alive = hb.exists() && System.currentTimeMillis() - hb.lastModified() < 60_000
-                  statusView.text = when {
-                      !running && !alive -> "Stopped"
-                      editing -> "Running — EDITING (touch pass-through)"
-                      paused -> "Running — PAUSED (Home×3 to resume)"
-                      alive -> "Running — filtering"
-                      else -> "Starting…"
-                  }
-                  toggleBtn.text = if (running) "Stop" else "Start"
+              override fun onPause() {
+                  super.onPause()
+                  try { File(filesDir, "editing").delete() } catch (_: Throwable) { }
               }
 
-              private fun ensureUsageAccess() {
-                  val appOps = getSystemService(Context.APP_OPS_SERVICE) as AppOpsManager
-                  @Suppress("DEPRECATION")
-                  val mode = if (Build.VERSION.SDK_INT >= 29) {
-                      appOps.unsafeCheckOpNoThrow(
-                          AppOpsManager.OPSTR_GET_USAGE_STATS,
-                          android.os.Process.myUid(), packageName)
-                  } else {
-                      appOps.checkOpNoThrow(
-                          AppOpsManager.OPSTR_GET_USAGE_STATS,
-                          android.os.Process.myUid(), packageName)
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  window.addFlags(WindowManager.LayoutParams.FLAG_FULLSCREEN)
+                  setContentView(R.layout.activity_region_editor)
+
+                  profileName = intent.getStringExtra("profile") ?: "default"
+                  profile = ProfileManager.load(this, profileName)
+
+                  view = findViewById(R.id.editor_view)
+                  view.regions = profile.regions
+                  view.onChange = {
+                      profile.regions = view.regions
+                      ProfileManager.save(this, profile)
                   }
-                  if (mode != AppOpsManager.MODE_ALLOWED) {
-                      Toast.makeText(this, "Grant Usage Access for per-app profiles",
-                          Toast.LENGTH_LONG).show()
-                      startActivity(Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS))
+
+                  val pSeek = findViewById<SeekBar>(R.id.pressure_seek)
+                  val pVal = findViewById<TextView>(R.id.pressure_val)
+                  val dEdit = findViewById<EditText>(R.id.duration_edit)
+
+                  fun refresh() {
+                      val idx = view.selected
+                      if (idx in profile.regions.indices) {
+                          val r = profile.regions[idx]
+                          val p = (r.minPressure * 100f).toInt().coerceIn(0, 100)
+                          if (pSeek.progress != p) pSeek.progress = p
+                          pVal.text = "%.2f".format(r.minPressure)
+                          if (dEdit.text.toString() != r.minDuration.toString())
+                              dEdit.setText(r.minDuration.toString())
+                      } else {
+                          pVal.text = "-"
+                      }
+                  }
+                  view.onSelectionChanged = { refresh() }
+
+                  pSeek.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                      override fun onProgressChanged(sb: SeekBar?, p: Int, fromUser: Boolean) {
+                          if (!fromUser) return
+                          val idx = view.selected
+                          if (idx in profile.regions.indices) {
+                              profile.regions[idx].minPressure = p / 100f
+                              pVal.text = "%.2f".format(p / 100f)
+                              view.invalidate()
+                              ProfileManager.save(this@RegionEditorActivity, profile)
+                          }
+                      }
+                      override fun onStartTrackingTouch(sb: SeekBar?) { }
+                      override fun onStopTrackingTouch(sb: SeekBar?) { }
+                  })
+
+                  dEdit.addTextChangedListener(object : TextWatcher {
+                      override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) { }
+                      override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) { }
+                      override fun afterTextChanged(s: Editable?) {
+                          val idx = view.selected
+                          if (idx in profile.regions.indices) {
+                              profile.regions[idx].minDuration = s?.toString()?.toIntOrNull() ?: 0
+                              ProfileManager.save(this@RegionEditorActivity, profile)
+                          }
+                      }
+                  })
+
+                  refresh()
+
+                  findViewById<Spinner>(R.id.type_spinner).adapter =
+                      ArrayAdapter(this, android.R.layout.simple_spinner_dropdown_item,
+                          listOf("Rectangle", "Circle", "Ellipse"))
+
+                  findViewById<Button>(R.id.add_center).setOnClickListener {
+                      val type = findViewById<Spinner>(R.id.type_spinner).selectedItemPosition
+                      val excl = findViewById<CheckBox>(R.id.exclude_check).isChecked
+                      view.addAtCenter(type, excl)
+                  }
+                  findViewById<Button>(R.id.delete).setOnClickListener { view.deleteSelected() }
+                  findViewById<Button>(R.id.save).setOnClickListener {
+                      profile.regions = view.regions
+                      ProfileManager.save(this, profile)
+                      ProfileManager.activate(this, profileName)
+                      Toast.makeText(this, "Saved", Toast.LENGTH_SHORT).show()
+                      finish()
                   }
               }
           }
-          KTEOF
-          echo "MainActivity rewritten"
+          EOF
 
-      - name: Rewrite activity_main.xml
+          cat > app/src/main/java/com/umbratouch/app/GhostLogActivity.kt << 'EOF'
+          package com.umbratouch.app
+
+          import android.os.Bundle
+          import android.widget.ArrayAdapter
+          import android.widget.Button
+          import android.widget.ListView
+          import android.widget.TextView
+          import androidx.appcompat.app.AppCompatActivity
+
+          class GhostLogActivity : AppCompatActivity() {
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  setContentView(R.layout.activity_ghost_log)
+
+                  val list = findViewById<ListView>(R.id.log_list)
+                  val summary = findViewById<TextView>(R.id.summary)
+
+                  findViewById<Button>(R.id.clear).setOnClickListener {
+                      GhostLog.clear(this)
+                      finish()
+                  }
+
+                  Thread {
+                      val ghosts = GhostLog.read(this)
+                      val sample = if (ghosts.size > 1500) {
+                          val step = ghosts.size / 1500 + 1
+                          ghosts.filterIndexed { i, _ -> i % step == 0 }
+                      } else ghosts
+
+                      val clusters = try {
+                          Dbscan.cluster(sample, 0.03f, 3)
+                      } catch (_: Throwable) {
+                          emptyList<List<Int>>()
+                      }
+
+                      val lines = mutableListOf<String>()
+                      lines.add("Total points: ${ghosts.size} (sampled ${sample.size})")
+                      clusters.forEachIndexed { i, cl ->
+                          val pts = cl.mapNotNull { sample.getOrNull(it) }
+                          if (pts.isNotEmpty()) {
+                              val cx = pts.map { it.first }.average()
+                              val cy = pts.map { it.second }.average()
+                              val minX = pts.minOfOrNull { it.first } ?: 0f
+                              val maxX = pts.maxOfOrNull { it.first } ?: 0f
+                              val minY = pts.minOfOrNull { it.second } ?: 0f
+                              val maxY = pts.maxOfOrNull { it.second } ?: 0f
+                              lines.add(
+                                  String.format(
+                                      "Cluster %d: %d pts · center (%.4f, %.4f) · X %.3f–%.3f Y %.3f–%.3f",
+                                      i + 1, cl.size, cx, cy, minX, maxX, minY, maxY
+                                  )
+                              )
+                          }
+                      }
+
+                      runOnUiThread {
+                          if (isFinishing) return@runOnUiThread
+                          summary.text = "${ghosts.size} ghost taps · ${clusters.size} clusters"
+                          list.adapter = ArrayAdapter(
+                              this, android.R.layout.simple_list_item_1, lines
+                          )
+                      }
+                  }.start()
+              }
+          }
+          EOF
+          echo "Kotlin UI rewritten"
+
+      - name: Rewrite layouts + resources + asset
         run: |
           set -e
-          cat > app/src/main/res/layout/activity_main.xml << 'XMLEOF'
+          mkdir -p app/src/main/res/layout app/src/main/res/values app/src/main/assets
+
+          cat > app/src/main/res/layout/activity_main.xml << 'EOF'
           <?xml version="1.0" encoding="utf-8"?>
           <ScrollView xmlns:android="http://schemas.android.com/apk/res/android"
               android:layout_width="match_parent"
@@ -1715,7 +2408,7 @@ jobs:
                   <CheckBox android:id="@+id/boot_check"
                       android:layout_width="wrap_content"
                       android:layout_height="wrap_content"
-                      android:text="Notify on boot (tap to start)"/>
+                      android:text="Notify on boot"/>
 
                   <Button android:id="@+id/profiles"
                       android:layout_width="match_parent"
@@ -1731,6 +2424,13 @@ jobs:
                       android:layout_width="match_parent"
                       android:layout_height="wrap_content"
                       android:text="Ghost Log"/>
+
+                  <TextView
+                      android:layout_width="match_parent"
+                      android:layout_height="wrap_content"
+                      android:text="Emergency: press Home x3 within 1.5s to stop filtering"
+                      android:paddingTop="8dp"
+                      android:textSize="12sp"/>
 
                   <TextView
                       android:layout_width="match_parent"
@@ -1752,40 +2452,21 @@ jobs:
                       android:layout_width="match_parent"
                       android:layout_height="wrap_content">
 
-                      <RadioButton
-                          android:id="@+id/mf_off"
-                          android:layout_width="0dp"
-                          android:layout_weight="1"
-                          android:layout_height="wrap_content"
-                          android:text="Off"/>
-
-                      <RadioButton
-                          android:id="@+id/mf_1"
-                          android:layout_width="0dp"
-                          android:layout_weight="1"
-                          android:layout_height="wrap_content"
-                          android:text="1"/>
-
-                      <RadioButton
-                          android:id="@+id/mf_2"
-                          android:layout_width="0dp"
-                          android:layout_weight="1"
-                          android:layout_height="wrap_content"
-                          android:text="2"/>
-
-                      <RadioButton
-                          android:id="@+id/mf_3"
-                          android:layout_width="0dp"
-                          android:layout_weight="1"
-                          android:layout_height="wrap_content"
-                          android:text="3"/>
-
-                      <RadioButton
-                          android:id="@+id/mf_4"
-                          android:layout_width="0dp"
-                          android:layout_weight="1"
-                          android:layout_height="wrap_content"
-                          android:text="4"/>
+                      <RadioButton android:id="@+id/mf_off"
+                          android:layout_width="0dp" android:layout_weight="1"
+                          android:layout_height="wrap_content" android:text="Off"/>
+                      <RadioButton android:id="@+id/mf_1"
+                          android:layout_width="0dp" android:layout_weight="1"
+                          android:layout_height="wrap_content" android:text="1"/>
+                      <RadioButton android:id="@+id/mf_2"
+                          android:layout_width="0dp" android:layout_weight="1"
+                          android:layout_height="wrap_content" android:text="2"/>
+                      <RadioButton android:id="@+id/mf_3"
+                          android:layout_width="0dp" android:layout_weight="1"
+                          android:layout_height="wrap_content" android:text="3"/>
+                      <RadioButton android:id="@+id/mf_4"
+                          android:layout_width="0dp" android:layout_weight="1"
+                          android:layout_height="wrap_content" android:text="4"/>
                   </RadioGroup>
 
                   <LinearLayout
@@ -1797,19 +2478,84 @@ jobs:
                       <TextView
                           android:layout_width="wrap_content"
                           android:layout_height="wrap_content"
-                          android:text="Global P: "
-                          android:minWidth="100dp"/>
-                      <SeekBar
-                          android:id="@+id/global_pressure_seek"
-                          android:layout_width="0dp"
-                          android:layout_weight="1"
-                          android:layout_height="wrap_content"
-                          android:max="100"/>
-                      <TextView
-                          android:id="@+id/global_pressure_val"
+                          android:text="Global Min P: "
+                          android:minWidth="110dp"/>
+                      <SeekBar android:id="@+id/global_pressure_seek"
+                          android:layout_width="0dp" android:layout_weight="1"
+                          android:layout_height="wrap_content" android:max="100"/>
+                      <TextView android:id="@+id/global_pressure_val"
                           android:layout_width="wrap_content"
                           android:layout_height="wrap_content"
-                          android:text="0.10"
+                          android:text="0.00" android:minWidth="44dp"
+                          android:gravity="end"/>
+                  </LinearLayout>
+
+                  <LinearLayout
+                      android:orientation="horizontal"
+                      android:layout_width="match_parent"
+                      android:layout_height="wrap_content"
+                      android:gravity="center_vertical">
+                      <TextView
+                          android:layout_width="wrap_content"
+                          android:layout_height="wrap_content"
+                          android:text="Global Min Dur(ms): "
+                          android:minWidth="140dp"/>
+                      <EditText android:id="@+id/global_duration_edit"
+                          android:layout_width="0dp" android:layout_weight="1"
+                          android:layout_height="wrap_content"
+                          android:inputType="number"
+                          android:hint="0 = off"/>
+                  </LinearLayout>
+
+                  <TextView
+                      android:layout_width="match_parent"
+                      android:layout_height="wrap_content"
+                      android:text="Min Dur = touches shorter than this are dropped (hold-and-drop). 0 = off. Inside a region, 60000 blocks the area completely."
+                      android:paddingTop="8dp"
+                      android:textSize="12sp"/>
+
+              </LinearLayout>
+          </ScrollView>
+          EOF
+
+          cat > app/src/main/res/layout/activity_region_editor.xml << 'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
+              android:layout_width="match_parent"
+              android:layout_height="match_parent">
+
+              <com.umbratouch.app.RegionEditorView
+                  android:id="@+id/editor_view"
+                  android:layout_width="match_parent"
+                  android:layout_height="match_parent"/>
+
+              <LinearLayout
+                  android:id="@+id/control_bar"
+                  android:orientation="vertical"
+                  android:layout_width="match_parent"
+                  android:layout_height="wrap_content"
+                  android:layout_gravity="bottom"
+                  android:background="#99000000"
+                  android:padding="4dp">
+
+                  <LinearLayout
+                      android:orientation="horizontal"
+                      android:layout_width="match_parent"
+                      android:layout_height="wrap_content"
+                      android:gravity="center_vertical">
+                      <TextView
+                          android:layout_width="wrap_content"
+                          android:layout_height="wrap_content"
+                          android:text="Min P:"
+                          android:textColor="#FFFFFF"/>
+                      <SeekBar android:id="@+id/pressure_seek"
+                          android:layout_width="0dp" android:layout_weight="1"
+                          android:layout_height="wrap_content" android:max="100"/>
+                      <TextView android:id="@+id/pressure_val"
+                          android:layout_width="wrap_content"
+                          android:layout_height="wrap_content"
+                          android:text="-"
+                          android:textColor="#FFFFFF"
                           android:minWidth="44dp"
                           android:gravity="end"/>
                   </LinearLayout>
@@ -1822,27 +2568,109 @@ jobs:
                       <TextView
                           android:layout_width="wrap_content"
                           android:layout_height="wrap_content"
-                          android:text="Global Dur(ms): "
-                          android:minWidth="120dp"/>
-                      <EditText
-                          android:id="@+id/global_duration_edit"
-                          android:layout_width="0dp"
-                          android:layout_weight="1"
+                          android:text="Min Dur(ms):"
+                          android:textColor="#FFFFFF"/>
+                      <EditText android:id="@+id/duration_edit"
+                          android:layout_width="0dp" android:layout_weight="1"
                           android:layout_height="wrap_content"
                           android:inputType="number"
-                          android:hint="0 = off"/>
+                          android:hint="0 = off · 60000 = block all"
+                          android:textColor="#FFFFFF"
+                          android:textColorHint="#AAAAAA"/>
                   </LinearLayout>
 
+                  <LinearLayout
+                      android:orientation="horizontal"
+                      android:layout_width="match_parent"
+                      android:layout_height="wrap_content">
+                      <Spinner android:id="@+id/type_spinner"
+                          android:layout_width="0dp" android:layout_weight="1"
+                          android:layout_height="wrap_content"/>
+                      <CheckBox android:id="@+id/exclude_check"
+                          android:layout_width="wrap_content"
+                          android:layout_height="wrap_content"
+                          android:text="Exclude"/>
+                      <Button android:id="@+id/add_center"
+                          android:layout_width="wrap_content"
+                          android:layout_height="wrap_content"
+                          android:text="Add"/>
+                      <Button android:id="@+id/delete"
+                          android:layout_width="wrap_content"
+                          android:layout_height="wrap_content"
+                          android:text="Del"/>
+                      <Button android:id="@+id/save"
+                          android:layout_width="wrap_content"
+                          android:layout_height="wrap_content"
+                          android:text="Save"/>
+                  </LinearLayout>
               </LinearLayout>
-          </ScrollView>
-          XMLEOF
-          echo "activity_main rewritten"
+          </FrameLayout>
+          EOF
 
-      - name: Add fallback .kl asset
-        run: |
-          set -e
-          mkdir -p app/src/main/assets
-          cat > app/src/main/assets/InputBlocker_Virtual_Touch.kl << 'KLEOF'
+          cat > app/src/main/res/layout/activity_profile.xml << 'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+              android:orientation="vertical"
+              android:layout_width="match_parent"
+              android:layout_height="match_parent">
+
+              <LinearLayout
+                  android:orientation="horizontal"
+                  android:layout_width="match_parent"
+                  android:layout_height="wrap_content">
+                  <EditText android:id="@+id/new_name"
+                      android:layout_width="0dp" android:layout_weight="1"
+                      android:layout_height="wrap_content"
+                      android:hint="profile or package name"/>
+                  <Button android:id="@+id/add"
+                      android:layout_width="wrap_content"
+                      android:layout_height="wrap_content"
+                      android:text="Add"/>
+              </LinearLayout>
+
+              <ListView android:id="@+id/profile_list"
+                  android:layout_width="match_parent"
+                  android:layout_height="match_parent"/>
+          </LinearLayout>
+          EOF
+
+          cat > app/src/main/res/layout/activity_ghost_log.xml << 'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+              android:orientation="vertical"
+              android:layout_width="match_parent"
+              android:layout_height="match_parent">
+
+              <TextView android:id="@+id/summary"
+                  android:layout_width="match_parent"
+                  android:layout_height="wrap_content"
+                  android:padding="8dp"/>
+
+              <Button android:id="@+id/clear"
+                  android:layout_width="match_parent"
+                  android:layout_height="wrap_content"
+                  android:text="Clear log"/>
+
+              <ListView android:id="@+id/log_list"
+                  android:layout_width="match_parent"
+                  android:layout_height="0dp"
+                  android:layout_weight="1"/>
+          </LinearLayout>
+          EOF
+
+          cat > app/src/main/res/values/strings.xml << 'EOF'
+          <resources>
+              <string name="app_name">UmbraTouch</string>
+          </resources>
+          EOF
+
+          cat > app/src/main/res/values/themes.xml << 'EOF'
+          <resources>
+              <style name="Theme.IB" parent="Theme.Material3.DayNight.NoActionBar"/>
+          </resources>
+          EOF
+
+          cat > app/src/main/assets/UmbraTouch_Virtual_Touch.kl << 'EOF'
           key 158 BACK
           key 172 HOME
           key 102 HOME
@@ -1853,13 +2681,13 @@ jobs:
           key 116 POWER
           key 115 VOLUME_UP
           key 114 VOLUME_DOWN
-          KLEOF
-          echo "fallback KL asset added"
+          EOF
+          echo "layouts + assets rewritten"
 
-      - name: Rewrite build_daemon.sh (multi-ABI)
+      - name: Rewrite build_daemon.sh
         run: |
           set -e
-          cat > build_daemon.sh << 'BASHEOF'
+          cat > build_daemon.sh << 'EOF'
           #!/usr/bin/env bash
           set -euo pipefail
           NDK="${ANDROID_NDK_HOME:-${ANDROID_NDK:-}}"
@@ -1879,49 +2707,21 @@ jobs:
               -o "app/src/main/assets/$out"
             ls -lh "app/src/main/assets/$out"
           done
-          BASHEOF
-          chmod +x build_daemon.sh
-          echo "build_daemon.sh rewritten"
-
-      - name: Rename package to com.ghostblock.app
-        run: |
-          set -e
-          mkdir -p app/src/main/java/com/ghostblock
-          mv app/src/main/java/com/inputblocker/root app/src/main/java/com/ghostblock/app
-          rm -rf app/src/main/java/com/inputblocker
-
-          find app/src/main -type f \( -name '*.kt' -o -name '*.xml' -o -name '*.cpp' -o -name '*.hpp' \) \
-            -exec sed -i 's/com\.inputblocker\.root/com.ghostblock.app/g' {} +
-
-          sed -i 's/namespace = "com.inputblocker.root"/namespace = "com.ghostblock.app"/' app/build.gradle.kts
-          sed -i 's/applicationId = "com.inputblocker.root"/applicationId = "com.ghostblock.app"/' app/build.gradle.kts
-
-          cat > app/src/main/res/values/strings.xml << 'EOF'
-          <resources>
-              <string name="app_name">Ghostblock</string>
-          </resources>
           EOF
-
-          echo "renamed. verifying:"
-          grep -r 'inputblocker' app/src/main/ | head -5 || echo "no old refs"
-          grep -n 'namespace\|applicationId' app/build.gradle.kts
+          chmod +x build_daemon.sh
+          echo "build_daemon rewritten"
 
       - name: Process app icon
         run: |
           set -e
-          if [ ! -f icon.png ]; then
-            echo "::error::Upload your icon as icon.png at repo root"
-            exit 1
-          fi
-          echo "icon.png found:"
-          file icon.png
-
           if ! command -v convert >/dev/null 2>&1; then
             sudo apt-get update -qq
             sudo apt-get install -y -qq imagemagick >/dev/null
           fi
-          convert --version | head -1
-
+          if [ ! -f icon.png ]; then
+            echo "icon.png missing - generating placeholder"
+            convert -size 512x512 xc:'#101820' -fill '#00E5FF' -draw 'circle 256,256 256,150' icon.png
+          fi
           for spec in "mdpi 48" "hdpi 72" "xhdpi 96" "xxhdpi 144" "xxxhdpi 192"; do
             set -- $spec
             density=$1; size=$2
@@ -1931,83 +2731,14 @@ jobs:
           done
           ls -la app/src/main/res/mipmap-*/ic_launcher.png
 
-      - name: Add open source files
-        run: |
-          set -e
-          cat > LICENSE << 'EOF'
-          MIT License
-
-          Copyright (c) 2026 Ghostblock contributors
-
-          Permission is hereby granted, free of charge, to any person obtaining a copy
-          of this software and associated documentation files (the "Software"), to deal
-          in the Software without restriction, including without limitation the rights
-          to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-          copies of the Software, and to permit persons to whom the Software is
-          furnished to do so, subject to the following conditions:
-
-          The above copyright notice and this permission notice shall be included in all
-          copies or substantial portions of the Software.
-
-          THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-          IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-          FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-          AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-          LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-          OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-          SOFTWARE.
-          EOF
-
-          cat > .gitignore << 'EOF'
-          .gradle/
-          build/
-          local.properties
-          *.iml
-          .idea/
-          .DS_Store
-          EOF
-
-          cat > README.md << 'EOF'
-          # Ghostblock
-
-          Root app that blocks phantom ("ghost") touchscreen taps on Android.
-          Architecture: evdev grab + uinput virtual touchscreen — no Xposed, no boot hooks.
-
-          ## Features
-          - evdev grab + uinput virtual touch device (no LSPosed)
-          - per-region pressure + duration filtering
-          - whole-screen max-fingers limit (Off / 1 / 2 / 3 / 4)
-          - whole-screen global pressure + duration filter
-          - per-app profiles, DBSCAN auto-tighten, adaptive optimizer
-          - home-button ×3 emergency pause
-          - rotation-safe regions (native panel coordinates)
-          - auto per-device keylayout (physical .kl copied to virtual)
-          - multi-ABI: armeabi-v7a + arm64-v8a
-          - Android 8.0+ (API 26+)
-
-          ## Install
-          1. Reboot (kills any stale daemon from other apps)
-          2. Install `app-debug.apk`
-          3. Open → grant Usage Access → Start → grant root
-          4. Profiles → default → draw region over ghost area
-          5. Global P slider default 0.10 → adjust as needed
-          6. Save
-
-          ## Credits
-          Inspired by Laviesss's InputBlocker Magisk/LSPosed module.
-          Ghostblock reimplements the core filtering logic as a root app.
-          EOF
-
-          echo "open source files added"
-
-      - name: Build native daemons (armv7 + arm64)
+      - name: Build native daemons
         run: |
           set -e
           bash build_daemon.sh
           ls -lh app/src/main/assets/
           test -s app/src/main/assets/inputblockerd-armv7 || { echo "armv7 daemon empty"; exit 1; }
           test -s app/src/main/assets/inputblockerd-arm64 || { echo "arm64 daemon empty"; exit 1; }
-          test -s app/src/main/assets/InputBlocker_Virtual_Touch.kl || { echo "KL empty"; exit 1; }
+          test -s app/src/main/assets/UmbraTouch_Virtual_Touch.kl || { echo "KL empty"; exit 1; }
 
       - name: Build APK
         run: gradle assembleDebug --no-daemon --stacktrace
@@ -2015,6 +2746,6 @@ jobs:
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
-          name: Ghostblock-debug-apk-v1
+          name: UmbraTouch-debug-apk
           path: app/build/outputs/apk/debug/*.apk
           if-no-files-found: error
