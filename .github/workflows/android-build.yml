@@ -9,592 +9,169 @@ jobs:
   build:
     runs-on: ubuntu-latest
     timeout-minutes: 30
-
     steps:
-      - name: Checkout repo
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
-      - name: Set up JDK 17
-        uses: actions/setup-java@v4
+      - uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '17'
 
-      - name: Set up Android SDK
-        run: |
-          set -e
-          CT_DIR=""
-          for d in "$ANDROID_HOME/cmdline-tools/latest" \
-                   "$ANDROID_HOME/cmdline-tools/16.0" \
-                   "$ANDROID_HOME/cmdline-tools/20.0"; do
-            if [ -x "$d/bin/sdkmanager" ]; then CT_DIR="$d"; break; fi
-          done
-          if [ -z "$CT_DIR" ]; then
-            echo "::error::No cmdline-tools found under $ANDROID_HOME/cmdline-tools"
-            exit 1
-          fi
-          echo "CT_DIR=$CT_DIR" >> $GITHUB_ENV
-          "$CT_DIR/bin/sdkmanager" \
-            "platform-tools" \
-            "platforms;android-33" \
-            "build-tools;33.0.2" > /dev/null
-          yes | "$CT_DIR/bin/sdkmanager" --licenses > /dev/null || true
-
-      - name: Set up Gradle 8.1
-        uses: gradle/actions/setup-gradle@v3
+      - uses: gradle/actions/setup-gradle@v3
         with:
           gradle-version: '8.1'
 
-      - name: Install NDK r25
+      - name: Build with fixes
         run: |
-          set -e
-          "$CT_DIR/bin/sdkmanager" "ndk;25.2.9519653" > /dev/null
-          NDK_DIR="$ANDROID_HOME/ndk/25.2.9519653"
-          test -d "$NDK_DIR"
-          echo "ANDROID_NDK_HOME=$NDK_DIR" >> $GITHUB_ENV
+          cat > /tmp/fix.sh <<'FIX_END'
+          #!/usr/bin/env bash
+          # Run from repo root, BEFORE the package rename step.
+          set -euo pipefail
+          C=app/src/main/cpp
+          K=app/src/main/java/com/inputblocker/root
 
-      - name: Extract project zip
-        run: |
-          set -e
-          ZIP=""
-          for f in *.zip *.zip.txt *.ZIP; do
-            if [ -f "$f" ] && unzip -l "$f" >/dev/null 2>&1; then
-              ZIP="$f"; break
-            fi
-          done
-          if [ -z "$ZIP" ]; then
-            echo "::error::No zip file at repo root."
-            ls -la
-            exit 1
-          fi
-          echo "Found: $ZIP"
-          unzip -q "$ZIP"
-          if [ -d "InputBlockerRoot" ]; then
-            cp -a InputBlockerRoot/. .
-            rm -rf InputBlockerRoot
-          fi
-          ls -la
-
-      - name: Verify structure
-        run: |
-          test -f settings.gradle.kts || { echo "missing settings.gradle.kts"; exit 1; }
-          test -f app/build.gradle.kts || { echo "missing app/build.gradle.kts"; exit 1; }
-          test -f app/src/main/cpp/main.cpp || { echo "missing main.cpp"; exit 1; }
-          test -f build_daemon.sh || { echo "missing build_daemon.sh"; exit 1; }
-          echo "structure OK"
-
-      - name: Rewrite AndroidManifest.xml
-        run: |
-          set -e
-          cat > app/src/main/AndroidManifest.xml << 'XMLEOF'
-          <?xml version="1.0" encoding="utf-8"?>
-          <manifest xmlns:android="http://schemas.android.com/apk/res/android"
-              xmlns:tools="http://schemas.android.com/tools">
-
-              <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
-              <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
-              <uses-permission android:name="android.permission.PACKAGE_USAGE_STATS"
-                  tools:ignore="ProtectedPermissions"/>
-              <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED"/>
-
-              <application
-                  android:allowBackup="false"
-                  android:icon="@mipmap/ic_launcher"
-                  android:roundIcon="@mipmap/ic_launcher"
-                  android:label="@string/app_name"
-                  android:theme="@style/Theme.IB">
-
-                  <activity android:name=".MainActivity" android:exported="true">
-                      <intent-filter>
-                          <action android:name="android.intent.action.MAIN"/>
-                          <category android:name="android.intent.category.LAUNCHER"/>
-                      </intent-filter>
-                  </activity>
-
-                  <activity android:name=".ProfileActivity"/>
-                  <activity android:name=".RegionEditorActivity"
-                      android:screenOrientation="unspecified"/>
-                  <activity android:name=".GhostLogActivity"/>
-
-                  <service
-                      android:name=".FilterService"
-                      android:foregroundServiceType="dataSync"
-                      android:exported="false"/>
-
-                  <receiver
-                      android:name=".BootReceiver"
-                      android:exported="true">
-                      <intent-filter>
-                          <action android:name="android.intent.action.BOOT_COMPLETED"/>
-                          <action android:name="android.intent.action.QUICKBOOT_POWERON"/>
-                      </intent-filter>
-                  </receiver>
-              </application>
-          </manifest>
-          XMLEOF
-          echo "manifest rewritten"
-
-      - name: Patch Gradle config (minSdk 26 + JVM 17 + version)
-        run: |
-          set -e
-          sed -i 's/minSdk = [0-9]*/minSdk = 26/' app/build.gradle.kts
-          sed -i 's/versionCode = [0-9]*/versionCode = 17/' app/build.gradle.kts
-          sed -i 's/versionName = "[^"]*"/versionName = "3.0"/' app/build.gradle.kts
-          cat >> app/build.gradle.kts <<'EOF'
-          android {
-              compileOptions {
-                  sourceCompatibility = JavaVersion.VERSION_17
-                  targetCompatibility = JavaVersion.VERSION_17
-              }
-              kotlinOptions {
-                  jvmTarget = "17"
-              }
-          }
-          EOF
-          grep -E 'minSdk|version(Code|Name)' app/build.gradle.kts
-
-      - name: Patch Profile.regions val -> var
-        run: |
-          set -e
-          sed -i 's/val regions: MutableList<Region>/var regions: MutableList<Region>/' \
-            app/src/main/java/com/inputblocker/root/Config.kt
-          grep -n 'var regions' app/src/main/java/com/inputblocker/root/Config.kt || true
-
-      - name: Rewrite devices.hpp (254 keybit + full props)
-        run: |
-          set -e
-          cat > app/src/main/cpp/devices.hpp << 'CPPEOF'
-          #pragma once
-          #include <linux/input.h>
-          #include <linux/uinput.h>
-          #include <fcntl.h>
-          #include <unistd.h>
-          #include <sys/ioctl.h>
-          #include <dirent.h>
-          #include <cstring>
-          #include <cstdio>
-          #include <string>
-          #include <vector>
-
-          #ifndef KEY_HOMEPAGE
-          #define KEY_HOMEPAGE 172
-          #endif
-          #ifndef KEY_HOME
-          #define KEY_HOME 102
-          #endif
-          #ifndef KEY_APP_SWITCH
-          #define KEY_APP_SWITCH 580
-          #endif
-
-          struct DeviceInfo {
-              std::string path;
-              int fd = -1;
-              int abs_x_max = 0;
-              int abs_y_max = 0;
-              int abs_pressure_max = 0;
-              bool has_pressure = false;
-              bool has_btn_touch = false;
-              bool has_mt_slot = false;
-              bool has_tracking_id = false;
-          };
-
-          static inline bool has_bit(unsigned long* bits, int bit) {
-              return (bits[bit / (8 * sizeof(long))] >> (bit % (8 * sizeof(long)))) & 1;
-          }
-
-          static DeviceInfo find_touchscreen() {
-              DeviceInfo info;
-              DIR* dir = opendir("/dev/input");
-              if (!dir) return info;
-              struct dirent* entry;
-              while ((entry = readdir(dir))) {
-                  if (strncmp(entry->d_name, "event", 5) != 0) continue;
-                  std::string path = std::string("/dev/input/") + entry->d_name;
-                  int fd = open(path.c_str(), O_RDONLY | O_NONBLOCK);
-                  if (fd < 0) continue;
-                  unsigned long evbit[8] = {0};
-                  unsigned long absbit[8] = {0};
-                  unsigned long keybit[32] = {0};
-                  ioctl(fd, EVIOCGBIT(0, sizeof(evbit)), evbit);
-                  ioctl(fd, EVIOCGBIT(EV_ABS, sizeof(absbit)), absbit);
-                  ioctl(fd, EVIOCGBIT(EV_KEY, sizeof(keybit)), keybit);
-                  if (!has_bit(evbit, EV_ABS) || !has_bit(absbit, ABS_MT_POSITION_X)) {
-                      close(fd); continue;
-                  }
-                  info.path = path;
-                  info.fd = fd;
-                  struct input_absinfo xi, yi, pi;
-                  ioctl(fd, EVIOCGABS(ABS_MT_POSITION_X), &xi);
-                  ioctl(fd, EVIOCGABS(ABS_MT_POSITION_Y), &yi);
-                  info.abs_x_max = xi.maximum;
-                  info.abs_y_max = yi.maximum;
-                  if (has_bit(absbit, ABS_MT_PRESSURE)) {
-                      ioctl(fd, EVIOCGABS(ABS_MT_PRESSURE), &pi);
-                      info.abs_pressure_max = pi.maximum;
-                      info.has_pressure = true;
-                  }
-                  info.has_btn_touch = has_bit(keybit, BTN_TOUCH);
-                  info.has_mt_slot = has_bit(absbit, ABS_MT_SLOT);
-                  info.has_tracking_id = has_bit(absbit, ABS_MT_TRACKING_ID);
-                  break;
-              }
-              closedir(dir);
-              return info;
-          }
-
-          static DeviceInfo find_home_device() {
-              DeviceInfo info;
-              DIR* dir = opendir("/dev/input");
-              if (!dir) return info;
-              struct dirent* entry;
-              while ((entry = readdir(dir))) {
-                  if (strncmp(entry->d_name, "event", 5) != 0) continue;
-                  std::string path = std::string("/dev/input/") + entry->d_name;
-                  int fd = open(path.c_str(), O_RDONLY | O_NONBLOCK);
-                  if (fd < 0) continue;
-                  unsigned long keybit[32] = {0};
-                  ioctl(fd, EVIOCGBIT(EV_KEY, sizeof(keybit)), keybit);
-                  if (has_bit(keybit, KEY_HOMEPAGE) || has_bit(keybit, KEY_HOME)) {
-                      info.path = path;
-                      info.fd = fd;
-                      break;
-                  }
-                  close(fd);
-              }
-              closedir(dir);
-              return info;
-          }
-
-          static int create_uinput_from_touch(int phys_fd) {
-              int fd = open("/dev/uinput", O_WRONLY | O_NONBLOCK);
-              if (fd < 0) return -1;
-              ioctl(fd, UI_SET_EVBIT, EV_SYN);
-              ioctl(fd, UI_SET_EVBIT, EV_ABS);
-              ioctl(fd, UI_SET_EVBIT, EV_KEY);
-              ioctl(fd, UI_SET_PROPBIT, INPUT_PROP_DIRECT);
-
-              unsigned long absbit[8] = {0};
-              ioctl(phys_fd, EVIOCGBIT(EV_ABS, sizeof(absbit)), absbit);
-              struct input_absinfo abs;
-              for (int i = 0; i < ABS_MAX; i++) {
-                  if (!has_bit(absbit, i)) continue;
-                  if (ioctl(phys_fd, EVIOCGABS(i), &abs) < 0) continue;
-                  ioctl(fd, UI_SET_ABSBIT, i);
-              }
-
-              unsigned long keybit[32] = {0};
-              ioctl(phys_fd, EVIOCGBIT(EV_KEY, sizeof(keybit)), keybit);
-              for (int i = 0; i < KEY_MAX; i++) {
-                  if (!has_bit(keybit, i)) continue;
-                  ioctl(fd, UI_SET_KEYBIT, i);
-              }
-
-              ioctl(fd, UI_SET_KEYBIT, BTN_TOUCH);
-              ioctl(fd, UI_SET_KEYBIT, BTN_TOOL_FINGER);
-              ioctl(fd, UI_SET_KEYBIT, KEY_BACK);
-              ioctl(fd, UI_SET_KEYBIT, KEY_MENU);
-              ioctl(fd, UI_SET_KEYBIT, KEY_HOME);
-              ioctl(fd, UI_SET_KEYBIT, KEY_HOMEPAGE);
-              ioctl(fd, UI_SET_KEYBIT, KEY_APP_SWITCH);
-              ioctl(fd, UI_SET_KEYBIT, 254);
-              ioctl(fd, UI_SET_KEYBIT, KEY_POWER);
-              ioctl(fd, UI_SET_KEYBIT, KEY_VOLUMEUP);
-              ioctl(fd, UI_SET_KEYBIT, KEY_VOLUMEDOWN);
-
-              struct uinput_user_dev uidev = {};
-              snprintf(uidev.name, UINPUT_MAX_NAME_SIZE, "InputBlocker Virtual Touch");
-              uidev.id.bustype = BUS_VIRTUAL;
-              uidev.id.vendor = 0x1234;
-              uidev.id.product = 0x5678;
-              uidev.id.version = 1;
-              for (int i = 0; i < ABS_MAX; i++) {
-                  if (!has_bit(absbit, i)) continue;
-                  if (ioctl(phys_fd, EVIOCGABS(i), &abs) < 0) continue;
-                  uidev.absmin[i] = abs.minimum;
-                  uidev.absmax[i] = abs.maximum;
-                  uidev.absfuzz[i] = abs.fuzz;
-                  uidev.absflat[i] = abs.flat;
-              }
-              write(fd, &uidev, sizeof(uidev));
-              ioctl(fd, UI_DEV_CREATE);
-              return fd;
-          }
-          CPPEOF
-          grep -n 'UI_SET_KEYBIT, 254' app/src/main/cpp/devices.hpp || { echo "device patch failed"; exit 1; }
-
-      - name: Rewrite filter.hpp
-        run: |
-          set -e
-          cat > app/src/main/cpp/filter.hpp << 'CPPEOF'
+          cat > $C/filter.hpp <<'EOF'
           #pragma once
           #include "devices.hpp"
           #include "config.hpp"
-          #include <atomic>
           #include <chrono>
           #include <vector>
-          #include <set>
-          #include <algorithm>
-          #include <sys/stat.h>
+          #include <string>
 
           static inline int64_t now_ms() {
               using namespace std::chrono;
               return duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();
           }
 
+          enum Verdict { WAIT, PASS, BLOCK };
+
           struct SlotState {
-              int tracking_id = -1;
-              float x = 0, y = 0, pressure = 0;
-              int64_t down_time = 0;
-              bool was_emitted = false;
-              std::vector<struct input_event> pending;
+              int id = -1;
+              int val[64] = {0};
+              bool has[64] = {false};
+              Verdict v = WAIT;
+              bool emitted = false, logged = false;
+              int64_t down = 0;
+              int max_dur = 0;
           };
 
           class Filter {
               std::vector<Region> regions;
-              int abs_x_max = 1, abs_y_max = 1, abs_pressure_max = 1;
-              bool has_pressure = false;
-              std::vector<SlotState> slots;
-              int current_slot = 0;
-              bool btn_touch_state = false;
-              std::atomic<bool>* paused_ptr = nullptr;
-              std::string ghost_log_path;
-              std::string pause_path;
+              int xmax = 1, ymax = 1, pmax = 1;
+              bool has_p = false, touching = false;
+              SlotState slots[32];
+              int cur = 0;
+              std::string log_path;
 
-              int g_max_fingers = 0;
-              float g_min_pressure = 0.0f;
-              int g_max_duration = 0;
-
-              int home_count = 0;
-              int64_t home_last_ms = 0;
-
-          public:
-              void configure(const Config& cfg, int xm, int ym, int pm, bool hp) {
-                  regions = cfg.regions;
-                  abs_x_max = xm > 0 ? xm : 1;
-                  abs_y_max = ym > 0 ? ym : 1;
-                  abs_pressure_max = pm > 0 ? pm : 1;
-                  has_pressure = hp;
+              static void send(int fd, int type, int code, int value) {
+                  struct input_event e = {};
+                  e.type = type; e.code = code; e.value = value;
+                  write(fd, &e, sizeof(e));
               }
-              void set_globals(int mf, float mp, int md) {
-                  g_max_fingers = mf;
-                  g_min_pressure = mp;
-                  g_max_duration = md;
-              }
-              void set_paused(std::atomic<bool>* p) { paused_ptr = p; }
-              void set_log_path(const std::string& p) { ghost_log_path = p; }
-              void set_pause_path(const std::string& p) { pause_path = p; }
-              bool is_paused() const { return paused_ptr && paused_ptr->load(); }
-
-              void process_events(struct input_event* evs, int count, int ufd) {
-                  for (int i = 0; i < count; i++) {
-                      auto& ev = evs[i];
-
-                      if (ev.type == EV_KEY && ev.code == BTN_TOUCH) continue;
-                      if (ev.type == EV_SYN && ev.code == SYN_MT_REPORT) continue;
-
-                      if (ev.type == EV_KEY) {
-                          write(ufd, &ev, sizeof(ev));
-
-                          if (ev.code == KEY_HOME || ev.code == KEY_HOMEPAGE) {
-                              if (ev.value == 1) {
-                                  int64_t t = now_ms();
-                                  if (t - home_last_ms < 1500) home_count++;
-                                  else home_count = 1;
-                                  home_last_ms = t;
-                                  if (home_count >= 3) {
-                                      toggle_pause();
-                                      home_count = 0;
-                                  }
-                              }
-                          }
-                          continue;
-                      }
-
-                      if (ev.type == EV_ABS && ev.code == ABS_MT_SLOT) {
-                          current_slot = ev.value;
-                          if (current_slot >= (int)slots.size())
-                              slots.resize(current_slot + 1);
-                          continue;
-                      }
-
-                      if (current_slot >= (int)slots.size())
-                          slots.resize(current_slot + 1);
-                      auto& slot = slots[current_slot];
-
-                      if (ev.type == EV_ABS && ev.code == ABS_MT_TRACKING_ID) {
-                          if (ev.value == -1) slot.tracking_id = -1;
-                          else {
-                              slot.tracking_id = ev.value;
-                              slot.down_time = now_ms();
-                              slot.was_emitted = false;
-                              slot.pending.clear();
-                              slot.pending.push_back(ev);
-                          }
-                          continue;
-                      }
-                      if (ev.type == EV_ABS && ev.code == ABS_MT_POSITION_X) {
-                          slot.x = (float)ev.value / abs_x_max;
-                          slot.pending.push_back(ev);
-                          continue;
-                      }
-                      if (ev.type == EV_ABS && ev.code == ABS_MT_POSITION_Y) {
-                          slot.y = (float)ev.value / abs_y_max;
-                          slot.pending.push_back(ev);
-                          continue;
-                      }
-                      if (ev.type == EV_ABS && ev.code == ABS_MT_PRESSURE) {
-                          slot.pressure = (float)ev.value / abs_pressure_max;
-                          slot.pending.push_back(ev);
-                          continue;
-                      }
-                      if (ev.type == EV_SYN && ev.code == SYN_REPORT) {
-                          emit_frame(ufd, ev);
-                          continue;
-                      }
-                      slot.pending.push_back(ev);
-                  }
-              }
-
-          private:
-              void toggle_pause() {
-                  if (pause_path.empty()) return;
-                  struct stat st;
-                  bool was_paused = (stat(pause_path.c_str(), &st) == 0);
-                  if (was_paused) unlink(pause_path.c_str());
-                  else {
-                      int fd = open(pause_path.c_str(), O_CREAT | O_WRONLY, 0644);
-                      if (fd >= 0) close(fd);
-                  }
-                  if (paused_ptr) paused_ptr->store(!was_paused);
-              }
-
-              void emit_slot_header(int ufd, int slot_idx) {
-                  struct input_event ev = {};
-                  ev.type = EV_ABS; ev.code = ABS_MT_SLOT; ev.value = slot_idx;
-                  write(ufd, &ev, sizeof(ev));
-              }
-
-              bool is_ghost(const SlotState& slot) {
-                  if (is_paused()) return false;
-
-                  if (has_pressure && g_min_pressure > 0 && slot.pressure < g_min_pressure) {
-                      log_ghost(slot.x, slot.y);
-                      return true;
-                  }
-                  if (g_max_duration > 0) {
-                      int64_t dur = now_ms() - slot.down_time;
-                      if (dur > g_max_duration) {
-                          log_ghost(slot.x, slot.y);
-                          return true;
-                      }
-                  }
-
-                  for (const auto& r : regions) {
-                      if (!in_region(r, slot.x, slot.y)) continue;
-                      if (r.is_exclude) return false;
-                      bool p_fail = has_pressure && slot.pressure < r.min_pressure;
-                      int64_t dur = now_ms() - slot.down_time;
-                      bool d_fail = r.max_duration > 0 && dur > r.max_duration;
-                      if (p_fail || d_fail) {
-                          log_ghost(slot.x, slot.y);
-                          return true;
-                      }
-                  }
-                  return false;
-              }
-
-              void log_ghost(float x, float y) {
-                  if (ghost_log_path.empty()) return;
-                  FILE* f = fopen(ghost_log_path.c_str(), "a");
+              void log_ghost(SlotState& s) {
+                  if (s.logged) return;
+                  s.logged = true;
+                  FILE* f = fopen(log_path.c_str(), "a");
                   if (!f) return;
-                  fprintf(f, "%.4f,%.4f\n", x, y);
+                  if (ftell(f) > 200000) { fclose(f); f = fopen(log_path.c_str(), "w"); if (!f) return; }
+                  fprintf(f, "%.4f,%.4f\n", (float)s.val[ABS_MT_POSITION_X] / xmax,
+                          (float)s.val[ABS_MT_POSITION_Y] / ymax);
                   fclose(f);
               }
-
-              void emit_frame(int ufd, struct input_event& syn_report) {
-                  std::set<size_t> ghost_slots;
-                  if (g_max_fingers > 0 && !is_paused()) {
-                      std::vector<size_t> active;
-                      for (size_t i = 0; i < slots.size(); i++) {
-                          if (slots[i].tracking_id >= 0) active.push_back(i);
-                      }
-                      if ((int)active.size() > g_max_fingers) {
-                          std::sort(active.begin(), active.end(),
-                              [&](size_t a, size_t b) {
-                                  return slots[a].down_time < slots[b].down_time;
-                              });
-                          for (size_t k = g_max_fingers; k < active.size(); k++) {
-                              ghost_slots.insert(active[k]);
-                              log_ghost(slots[active[k]].x, slots[active[k]].y);
-                          }
-                      }
+              // Only touches that START inside a region are filtered.
+              void judge(SlotState& s) {
+                  float x = (float)s.val[ABS_MT_POSITION_X] / xmax;
+                  float y = (float)s.val[ABS_MT_POSITION_Y] / ymax;
+                  float p = (float)s.val[ABS_MT_PRESSURE] / pmax;
+                  for (const auto& r : regions)
+                      if (r.is_exclude && in_region(r, x, y)) { s.v = PASS; return; }
+                  int dur = 0;
+                  for (const auto& r : regions) {
+                      if (r.is_exclude || !in_region(r, x, y)) continue;
+                      if (r.min_pressure >= 0.99f) { s.v = BLOCK; log_ghost(s); return; }
+                      if (has_p && p < r.min_pressure) return;  // stay WAIT
+                      if (r.max_duration > 0) dur = r.max_duration;
                   }
-
-                  bool any_down = false;
-                  for (size_t i = 0; i < slots.size(); i++) {
-                      auto& slot = slots[i];
-                      if (slot.tracking_id < 0) {
-                          if (slot.was_emitted) {
-                              emit_slot_header(ufd, i);
-                              struct input_event ev = {};
-                              ev.type = EV_ABS; ev.code = ABS_MT_TRACKING_ID; ev.value = -1;
-                              write(ufd, &ev, sizeof(ev));
-                              slot.was_emitted = false;
-                          }
-                          slot.pending.clear();
+                  s.v = PASS;
+                  s.max_dur = dur;
+              }
+              void release(int ufd, int i) {
+                  send(ufd, EV_ABS, ABS_MT_SLOT, i);
+                  send(ufd, EV_ABS, ABS_MT_TRACKING_ID, -1);
+                  slots[i].emitted = false;
+              }
+              void frame(int ufd, bool passthrough) {
+                  bool any = false;
+                  for (int i = 0; i < 32; i++) {
+                      SlotState& s = slots[i];
+                      if (s.id < 0) {
+                          if (s.emitted) release(ufd, i);
                           continue;
                       }
-                      bool ghost = is_ghost(slot) || ghost_slots.count(i) > 0;
-                      if (!ghost) {
-                          emit_slot_header(ufd, i);
-                          for (auto& e : slot.pending) write(ufd, &e, sizeof(e));
-                          slot.was_emitted = true;
-                          slot.pending.clear();
-                          any_down = true;
-                      } else if (slot.was_emitted) {
-                          emit_slot_header(ufd, i);
-                          struct input_event ev = {};
-                          ev.type = EV_ABS; ev.code = ABS_MT_TRACKING_ID; ev.value = -1;
-                          write(ufd, &ev, sizeof(ev));
-                          slot.was_emitted = false;
-                          slot.pending.clear();
-                      } else {
-                          slot.pending.clear();
+                      if (passthrough) { s.v = PASS; s.max_dur = 0; }
+                      else if (s.v == WAIT) judge(s);
+                      if (s.v == PASS && s.max_dur > 0 && now_ms() - s.down > s.max_dur) {
+                          s.v = BLOCK; log_ghost(s);
                       }
+                      if (s.v != PASS) {
+                          if (s.emitted) release(ufd, i);
+                          continue;
+                      }
+                      send(ufd, EV_ABS, ABS_MT_SLOT, i);
+                      send(ufd, EV_ABS, ABS_MT_TRACKING_ID, s.id);
+                      for (int c = ABS_MT_TOUCH_MAJOR; c < 64; c++)
+                          if (c != ABS_MT_TRACKING_ID && s.has[c]) send(ufd, EV_ABS, c, s.val[c]);
+                      s.emitted = true;
+                      any = true;
                   }
-                  if (any_down != btn_touch_state) {
-                      struct input_event ev = {};
-                      ev.type = EV_KEY; ev.code = BTN_TOUCH;
-                      ev.value = any_down ? 1 : 0;
-                      write(ufd, &ev, sizeof(ev));
-                      btn_touch_state = any_down;
+                  if (any != touching) { send(ufd, EV_KEY, BTN_TOUCH, any); touching = any; }
+                  send(ufd, EV_SYN, SYN_REPORT, 0);
+              }
+
+          public:
+              void configure(const Config& c, int xm, int ym, int pm, bool hp) {
+                  regions = c.regions;
+                  xmax = xm > 0 ? xm : 1; ymax = ym > 0 ? ym : 1; pmax = pm > 0 ? pm : 1;
+                  has_p = hp;
+              }
+              void set_log_path(const std::string& p) { log_path = p; }
+
+              void process(const struct input_event& e, int ufd, bool passthrough) {
+                  if (e.type == EV_SYN && e.code == SYN_REPORT) { frame(ufd, passthrough); return; }
+                  if (e.type == EV_KEY) {
+                      if (e.code != BTN_TOUCH) send(ufd, EV_KEY, e.code, e.value);
+                      return;
                   }
-                  write(ufd, &syn_report, sizeof(syn_report));
+                  if (e.type != EV_ABS) return;
+                  if (e.code == ABS_MT_SLOT) { if (e.value >= 0 && e.value < 32) cur = e.value; return; }
+                  SlotState& s = slots[cur];
+                  if (e.code == ABS_MT_TRACKING_ID) {
+                      if (e.value >= 0) {
+                          if (s.id >= 0 && s.v != PASS) log_ghost(s);
+                          s.v = WAIT; s.logged = false; s.down = now_ms(); s.max_dur = 0;
+                      } else if (s.id >= 0 && s.v == WAIT) log_ghost(s);
+                      s.id = e.value;
+                      return;
+                  }
+                  if (e.code >= ABS_MT_TOUCH_MAJOR && e.code < 64) { s.val[e.code] = e.value; s.has[e.code] = true; }
               }
           };
-          CPPEOF
-          grep -n 'g_max_fingers' app/src/main/cpp/filter.hpp || { echo "filter patch failed"; exit 1; }
+          EOF
 
-      - name: Rewrite main.cpp (auto keylayout per device)
-        run: |
-          set -e
-          cat > app/src/main/cpp/main.cpp << 'CPPEOF'
+          cat > /tmp/main.cpp <<'EOF'
           #include "devices.hpp"
           #include "config.hpp"
           #include "filter.hpp"
-          #include "emergency.hpp"
-          #include <thread>
           #include <poll.h>
           #include <csignal>
           #include <sys/stat.h>
 
-          static std::atomic<bool> g_running{true};
-          static void sig_handler(int) { g_running.store(false); }
-
-          static const char* EDITING_FILE = "/data/data/com.ghostblock.app/files/editing";
-          static const char* APP_BINARY = "/data/data/com.ghostblock.app/files/inputblockerd";
-          static const char* GLOBALS_FILE = "/data/data/com.ghostblock.app/files/globals.conf";
-          static const char* ASSET_KL = "/data/data/com.ghostblock.app/files/InputBlocker_Virtual_Touch.kl";
+          static volatile sig_atomic_t g_run = 1;
+          static void on_sig(int) { g_run = 0; }
+          static std::string dir_of(const std::string& p) { return p.substr(0, p.rfind('/') + 1); }
+          static std::string ASSET_KL;
           static const char* OUT_KL = "/data/system/devices/keylayout/InputBlocker_Virtual_Touch.kl";
 
           static int64_t file_mtime(const std::string& p) {
@@ -603,240 +180,142 @@ jobs:
               return (int64_t)st.st_mtime * 1000 + st.st_mtim.tv_nsec / 1000000;
           }
 
-          static void load_globals(int& mf, float& mp, int& md) {
-              mf = 0; mp = 0.10f; md = 0;
-              FILE* f = fopen(GLOBALS_FILE, "r");
-              if (!f) return;
-              int imf; float fmp; int imd;
-              if (fscanf(f, "%d,%f,%d", &imf, &fmp, &imd) == 3) {
-                  mf = imf; mp = fmp; md = imd;
-              }
-              fclose(f);
-          }
-
-          static void install_keylayout(int phys_fd) {
-              char name[80] = {0};
-              if (ioctl(phys_fd, EVIOCGNAME(sizeof(name)), name) < 0) return;
-              if (name[0] == 0) return;
-
-              std::string safe;
-              for (int i = 0; i < 79 && name[i]; i++) {
-                  char c = name[i];
-                  if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
-                      (c >= '0' && c <= '9') || c == '_' || c == '-')
-                      safe += c;
-                  else
-                      safe += '_';
-              }
-
-              const char* dirs[] = {
-                  "/vendor/usr/keylayout/",
-                  "/system/usr/keylayout/",
-                  "/odm/usr/keylayout/",
-                  "/product/usr/keylayout/"
-              };
-
-              std::string content;
-              for (auto d : dirs) {
-                  std::string path = std::string(d) + safe + ".kl";
-                  FILE* f = fopen(path.c_str(), "r");
-                  if (f) {
-                      char buf[8192];
-                      size_t n;
-                      while ((n = fread(buf, 1, sizeof(buf), f)) > 0)
-                          content.append(buf, n);
-                      fclose(f);
-                      if (!content.empty()) break;
-                  }
-              }
-
-              if (content.empty()) {
-                  FILE* f = fopen(ASSET_KL, "r");
-                  if (f) {
-                      char buf[8192]; size_t n;
-                      while ((n = fread(buf, 1, sizeof(buf), f)) > 0)
-                          content.append(buf, n);
-                      fclose(f);
-                  }
-              }
-
-              if (content.empty()) return;
-
-              mkdir("/data/system", 0755);
-              mkdir("/data/system/devices", 0755);
-              mkdir("/data/system/devices/keylayout", 0755);
-
-              FILE* out = fopen(OUT_KL, "w");
-              if (out) {
-                  fwrite(content.data(), 1, content.size(), out);
-                  fclose(out);
-                  chmod(OUT_KL, 0644);
-                  fprintf(stderr, "keylayout installed (%zu bytes)\n", content.size());
-              }
-          }
+          //KEYLAYOUT
 
           int main(int argc, char** argv) {
-              std::string cfg_path, log_path, pause_path, heartbeat_path, dims_path;
-              for (int i = 1; i < argc; i++) {
-                  std::string a = argv[i];
-                  if (a == "--config" && i + 1 < argc) cfg_path = argv[++i];
-                  else if (a == "--log" && i + 1 < argc) log_path = argv[++i];
-                  else if (a == "--pause" && i + 1 < argc) pause_path = argv[++i];
-                  else if (a == "--heartbeat" && i + 1 < argc) heartbeat_path = argv[++i];
-                  else if (a == "--dims" && i + 1 < argc) dims_path = argv[++i];
+              std::string cfg_path, log_path, hb_path, a;
+              for (int i = 1; i + 1 < argc; i++) {
+                  a = argv[i];
+                  if (a == "--config") cfg_path = argv[++i];
+                  else if (a == "--log") log_path = argv[++i];
+                  else if (a == "--heartbeat") hb_path = argv[++i];
               }
-              if (cfg_path.empty() || log_path.empty() || pause_path.empty() ||
-                  heartbeat_path.empty()) {
-                  fprintf(stderr, "missing required args\n");
-                  return 2;
-              }
-
-              signal(SIGTERM, sig_handler);
-              signal(SIGINT, sig_handler);
-
-              unlink(EDITING_FILE);
+              if (cfg_path.empty() || log_path.empty() || hb_path.empty()) return 2;
+              ASSET_KL = dir_of(hb_path) + "InputBlocker_Virtual_Touch.kl";
+              const std::string editing = dir_of(hb_path) + "editing";
+              signal(SIGTERM, on_sig);
+              signal(SIGINT, on_sig);
+              unlink(editing.c_str());
 
               DeviceInfo touch = find_touchscreen();
-              if (touch.fd < 0) { fprintf(stderr, "no touchscreen\n"); return 3; }
-
+              if (touch.fd < 0) return 3;
               install_keylayout(touch.fd);
 
-              if (!dims_path.empty()) {
-                  FILE* f = fopen(dims_path.c_str(), "w");
-                  if (f) {
-                      fprintf(f, "%d,%d\n", touch.abs_x_max, touch.abs_y_max);
-                      fclose(f);
-                  }
+              // Open home-key devices before the virtual device exists, so it is never picked.
+              std::vector<struct pollfd> fds = {{touch.fd, POLLIN, 0}};
+              DIR* d = opendir("/dev/input");
+              while (d) {
+                  struct dirent* en = readdir(d);
+                  if (!en) { closedir(d); break; }
+                  if (strncmp(en->d_name, "event", 5) != 0) continue;
+                  std::string path = std::string("/dev/input/") + en->d_name;
+                  if (path == touch.path) continue;
+                  int fd = open(path.c_str(), O_RDONLY | O_NONBLOCK);
+                  if (fd < 0) continue;
+                  unsigned long keys[32] = {0};
+                  ioctl(fd, EVIOCGBIT(EV_KEY, sizeof(keys)), keys);
+                  if (has_bit(keys, KEY_HOME) || has_bit(keys, KEY_HOMEPAGE)) fds.push_back({fd, POLLIN, 0});
+                  else close(fd);
               }
 
               int ufd = create_uinput_from_touch(touch.fd);
-              if (ufd < 0) { close(touch.fd); return 4; }
+              if (ufd < 0) return 4;
               usleep(200 * 1000);
-
-              if (ioctl(touch.fd, EVIOCGRAB, 1) < 0) {
-                  fprintf(stderr, "EVIOCGRAB failed\n");
-                  ioctl(ufd, UI_DEV_DESTROY); close(ufd); close(touch.fd);
-                  return 5;
-              }
+              if (ioctl(touch.fd, EVIOCGRAB, 1) < 0) return 5;
 
               Config cfg;
-              cfg.load(cfg_path);
-              int64_t cfg_mtime = file_mtime(cfg_path);
-
               Filter filter;
-              filter.configure(cfg, touch.abs_x_max, touch.abs_y_max,
-                               touch.abs_pressure_max, touch.has_pressure);
               filter.set_log_path(log_path);
-              filter.set_pause_path(pause_path);
+              int64_t cfg_m = -2, hb_m = file_mtime(hb_path), hb_seen = now_ms(), checked = 0, home_last = 0;
+              int homes = 0;
+              bool pass = false;
 
-              int g_mf = 0; float g_mp = 0.10f; int g_md = 0;
-              load_globals(g_mf, g_mp, g_md);
-              filter.set_globals(g_mf, g_mp, g_md);
-              int64_t g_mtime = file_mtime(GLOBALS_FILE);
-
-              std::atomic<bool> paused{file_exists(pause_path)};
-              filter.set_paused(&paused);
-
-              DeviceInfo home = find_home_device();
-              std::thread em_thread;
-              if (!home.path.empty() && home.path != touch.path) {
-                  em_thread = std::thread(emergency_loop, home, pause_path, &g_running);
-              }
-
-              struct pollfd pfd = {};
-              pfd.fd = touch.fd;
-              pfd.events = POLLIN;
-
-              int tick = 0;
-              while (g_running.load()) {
-                  int r = poll(&pfd, 1, 100);
-                  if (r > 0 && (pfd.revents & POLLIN)) {
-                      struct input_event evs[64];
-                      ssize_t n = read(touch.fd, evs, sizeof(evs));
-                      if (n > 0)
-                          filter.process_events(evs, n / sizeof(struct input_event), ufd);
-                  }
-                  if (++tick % 5 == 0) {
-                      int64_t mt = file_mtime(cfg_path);
-                      if (mt != cfg_mtime) {
+              while (g_run) {
+                  if (now_ms() - checked >= 500) {
+                      checked = now_ms();
+                      int64_t m = file_mtime(cfg_path);
+                      if (m != cfg_m) {
+                          cfg_m = m;
                           cfg.load(cfg_path);
                           filter.configure(cfg, touch.abs_x_max, touch.abs_y_max,
                                            touch.abs_pressure_max, touch.has_pressure);
-                          cfg_mtime = mt;
                       }
-                      int64_t gmt = file_mtime(GLOBALS_FILE);
-                      if (gmt != g_mtime) {
-                          load_globals(g_mf, g_mp, g_md);
-                          filter.set_globals(g_mf, g_mp, g_md);
-                          g_mtime = gmt;
-                      }
-                      bool is_paused = file_exists(pause_path) || file_exists(EDITING_FILE);
-                      paused.store(is_paused);
-                      int64_t hb = file_mtime(heartbeat_path);
-                      if (hb > 0 && now_ms() - hb > 60000) {
-                          fprintf(stderr, "heartbeat lost, exiting\n");
-                          g_running.store(false);
-                      }
-                      if (access(APP_BINARY, F_OK) != 0) {
-                          fprintf(stderr, "app gone, exiting\n");
-                          g_running.store(false);
+                      pass = access(editing.c_str(), F_OK) == 0;
+                      int64_t h = file_mtime(hb_path);
+                      if (h != hb_m) { hb_m = h; hb_seen = now_ms(); }
+                      if (now_ms() - hb_seen > 90000 || access(argv[0], F_OK) != 0) break;
+                  }
+                  if (poll(fds.data(), fds.size(), 100) <= 0) continue;
+                  for (size_t k = 0; k < fds.size(); k++) {
+                      if (!(fds[k].revents & POLLIN)) continue;
+                      struct input_event ev[64];
+                      ssize_t n = read(fds[k].fd, ev, sizeof(ev));
+                      for (int i = 0; i < (int)(n / (ssize_t)sizeof(ev[0])); i++) {
+                          if (k == 0) filter.process(ev[i], ufd, pass);
+                          if (ev[i].type == EV_KEY && ev[i].value == 1 &&
+                              (ev[i].code == KEY_HOME || ev[i].code == KEY_HOMEPAGE)) {
+                              homes = now_ms() - home_last < 1500 ? homes + 1 : 1;
+                              home_last = now_ms();
+                              if (homes >= 3) g_run = 0;  // Home x3 = stop
+                          }
                       }
                   }
               }
-
-              if (em_thread.joinable()) em_thread.join();
               ioctl(touch.fd, EVIOCGRAB, 0);
-              close(touch.fd);
               ioctl(ufd, UI_DEV_DESTROY);
               close(ufd);
+              for (auto& p : fds) close(p.fd);
               return 0;
           }
-          CPPEOF
-          grep -n 'install_keylayout' app/src/main/cpp/main.cpp || { echo "main patch failed"; exit 1; }
+          EOF
+          python3 - <<'EOF'
+          p='app/src/main/cpp/main.cpp'
+          old=open(p).read()
+          kl=old[old.index('static void install_keylayout'):old.index('int main(')]
+          new=open('/tmp/main.cpp').read().replace('//KEYLAYOUT',kl.rstrip().replace('ASSET_KL, "r"','ASSET_KL.c_str(), "r"'))
+          open(p,'w').write(new)
+          EOF
 
-      - name: Add GlobalsManager.kt
-        run: |
-          set -e
-          cat > app/src/main/java/com/inputblocker/root/GlobalsManager.kt << 'KTEOF'
+          cat > $K/GhostLog.kt <<'EOF'
           package com.inputblocker.root
 
           import android.content.Context
           import java.io.File
 
-          data class Globals(
-              var maxFingers: Int = 0,
-              var minPressure: Float = 0.10f,
-              var maxDuration: Int = 0
-          )
+          object GhostLog {
+              fun file(ctx: Context) = File(ctx.filesDir, "blocklog.txt")
 
-          object GlobalsManager {
-              fun file(ctx: Context): File = File(ctx.filesDir, "globals.conf")
-
-              fun load(ctx: Context): Globals {
-                  val f = file(ctx)
-                  if (!f.exists()) return Globals()
-                  return try {
-                      val parts = f.readText().trim().split(",")
-                      Globals(
-                          maxFingers = (parts.getOrNull(0)?.toIntOrNull() ?: 0).coerceIn(0, 4),
-                          minPressure = parts.getOrNull(1)?.toFloatOrNull() ?: 0.10f,
-                          maxDuration = parts.getOrNull(2)?.toIntOrNull() ?: 0
-                      )
-                  } catch (_: Exception) { Globals() }
+              // The app must own the file; the root daemon only appends to it.
+              fun prepare(ctx: Context) {
+                  try {
+                      val f = file(ctx)
+                      if (f.exists() && !(f.canRead() && f.canWrite())) f.delete()
+                      f.createNewFile()
+                  } catch (_: Exception) {}
               }
 
-              fun save(ctx: Context, g: Globals) {
-                  g.maxFingers = g.maxFingers.coerceIn(0, 4)
-                  file(ctx).writeText("${g.maxFingers},${g.minPressure},${g.maxDuration}")
+              fun read(ctx: Context): List<Pair<Float, Float>> = try {
+                  val last = ArrayDeque<Pair<Float, Float>>()
+                  file(ctx).forEachLine { line ->
+                      val p = line.split(",")
+                      val x = p.getOrNull(0)?.toFloatOrNull()
+                      val y = p.getOrNull(1)?.toFloatOrNull()
+                      if (x != null && y != null) {
+                          last.addLast(x to y)
+                          if (last.size > 500) last.removeFirst()
+                      }
+                  }
+                  last.toList()
+              } catch (_: Exception) { emptyList() }
+
+              fun clear(ctx: Context) {
+                  try { file(ctx).delete() } catch (_: Exception) {}
+                  prepare(ctx)
               }
           }
-          KTEOF
-          echo "GlobalsManager added"
+          EOF
 
-      - name: Rewrite DaemonInstaller.kt (multi-ABI + KL asset)
-        run: |
-          set -e
-          cat > app/src/main/java/com/inputblocker/root/DaemonInstaller.kt << 'KTEOF'
+          cat > $K/DaemonInstaller.kt <<'EOF'
           package com.inputblocker.root
 
           import android.content.Context
@@ -844,128 +323,242 @@ jobs:
           import java.io.File
 
           object DaemonInstaller {
-              const val DAEMON_NAME = "inputblockerd"
-              const val KL_NAME = "InputBlocker_Virtual_Touch.kl"
-
-              fun pickAsset(): String {
-                  val abis = Build.SUPPORTED_ABIS
-                  return when {
-                      abis.any { it.startsWith("arm64") } -> "inputblockerd-arm64"
-                      abis.any { it.startsWith("armeabi") } -> "inputblockerd-armv7"
-                      else -> "inputblockerd-armv7"
-                  }
+              private fun copy(ctx: Context, asset: String, name: String): File {
+                  val f = File(ctx.filesDir, name)
+                  f.delete()
+                  ctx.assets.open(asset).use { i -> f.outputStream().use { i.copyTo(it) } }
+                  return f
               }
 
-              fun install(ctx: Context): File {
-                  val asset = pickAsset()
-                  val dest = File(ctx.filesDir, DAEMON_NAME)
-                  val marker = File(ctx.filesDir, ".installed")
-                  val prev = if (marker.exists()) marker.readText().trim() else ""
-                  if (!dest.exists() || dest.length() == 0L || prev != asset) {
-                      ctx.assets.open(asset).use { ins ->
-                          dest.outputStream().use { ins.copyTo(it) }
-                      }
-                      marker.delete()
-                  }
-                  dest.setExecutable(true, false)
-                  if (!marker.exists()) {
-                      runSu("chmod 755 ${dest.absolutePath}")
-                      marker.writeText(asset)
-                  }
-
-                  try {
-                      val klLocal = File(ctx.filesDir, KL_NAME)
-                      if (!klLocal.exists() || klLocal.length() == 0L) {
-                          ctx.assets.open(KL_NAME).use { ins ->
-                              klLocal.outputStream().use { ins.copyTo(it) }
-                          }
-                      }
-                  } catch (_: Throwable) { }
-
-                  return dest
-              }
-
-              fun isRunning(ctx: Context): Boolean {
-                  val hb = File(ctx.filesDir, "heartbeat")
-                  return hb.exists() && System.currentTimeMillis() - hb.lastModified() < 45_000
-              }
-
-              fun runSu(cmd: String): String {
-                  val p = ProcessBuilder("su", "-c", cmd)
-                      .redirectErrorStream(true).start()
-                  val out = p.inputStream.bufferedReader().readText()
+              fun runSu(cmd: String) {
+                  val p = ProcessBuilder("su", "-c", cmd).redirectErrorStream(true).start()
+                  p.inputStream.bufferedReader().readText()
                   p.waitFor()
-                  return out
               }
 
               fun launchDaemon(ctx: Context): Process {
-                  val exe = install(ctx)
-                  val cfg = File(ctx.filesDir, "active.conf").absolutePath
-                  val log = File(ctx.filesDir, "blocklog.txt").absolutePath
-                  val pause = File(ctx.filesDir, "pause").absolutePath
-                  val hb = File(ctx.filesDir, "heartbeat").absolutePath
-                  val dims = File(ctx.filesDir, "native_dims.txt").absolutePath
-                  val cmd = "killall -9 inputblockerd 2>/dev/null; sleep 0.3; exec ${exe.absolutePath} " +
-                            "--config $cfg --log $log --pause $pause --heartbeat $hb --dims $dims"
-                  return ProcessBuilder("su", "-c", cmd)
-                      .redirectErrorStream(true).start()
+                  runSu("killall inputblockerd; sleep 0.3")
+                  val arm64 = Build.SUPPORTED_ABIS.any { it.startsWith("arm64") }
+                  val exe = copy(ctx, if (arm64) "inputblockerd-arm64" else "inputblockerd-armv7", "inputblockerd")
+                  exe.setExecutable(true, false)
+                  copy(ctx, "InputBlocker_Virtual_Touch.kl", "InputBlocker_Virtual_Touch.kl")
+                  GhostLog.prepare(ctx)
+                  val d = ctx.filesDir.absolutePath
+                  return ProcessBuilder("su", "-c", "exec $d/inputblockerd --config $d/active.conf " +
+                      "--log $d/blocklog.txt --heartbeat $d/heartbeat").redirectErrorStream(true).start()
               }
           }
-          KTEOF
-          grep -n 'pickAsset' app/src/main/java/com/inputblocker/root/DaemonInstaller.kt || { echo "installer patch failed"; exit 1; }
+          EOF
 
-      - name: Rewrite FilterService.kt
-        run: |
-          set -e
-          cat > app/src/main/java/com/inputblocker/root/FilterService.kt << 'KTEOF'
+          cat > $K/FilterService.kt <<'EOF'
           package com.inputblocker.root
 
           import android.app.*
+          import android.content.BroadcastReceiver
+          import android.content.Context
           import android.content.Intent
-          import android.os.Build
+          import android.content.IntentFilter
+          import android.os.Handler
           import android.os.IBinder
+          import android.os.Looper
+          import android.os.PowerManager
           import androidx.core.app.NotificationCompat
           import java.io.File
+          import java.util.concurrent.Executors
 
           class FilterService : Service() {
-              private var proc: Process? = null
+              companion object {
+                  @Volatile var isRunning = false
+                  // One queue, so daemon start and stop can never overlap.
+                  private val queue = Executors.newSingleThreadExecutor()
+              }
+              @Volatile private var proc: Process? = null
+              @Volatile private var screenOn = true
               private var hbThread: Thread? = null
-              private var watcher: ForegroundAppWatcher? = null
-              private var running = false
+
+              private val screen = object : BroadcastReceiver() {
+                  override fun onReceive(c: Context, i: Intent) {
+                      screenOn = i.action == Intent.ACTION_SCREEN_ON
+                      if (screenOn) startDaemon() else stopDaemon()
+                  }
+              }
 
               override fun onBind(intent: Intent?): IBinder? = null
 
-              override fun onCreate() {
-                  super.onCreate()
-                  createChannel()
-                  ProfileManager.ensureDefault(this)
-                  if (!ProfileManager.activeConf(this).exists())
-                      ProfileManager.activate(this, "default")
-                  try { DaemonInstaller.install(this) } catch (_: Throwable) { }
-                  watcher = ForegroundAppWatcher(this).also { it.start() }
-                  AdaptiveOptimizer.start(this)
-              }
-
               override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-                  if (intent?.action == "STOP") {
-                      stopFilter(); stopSelf(); return START_NOT_STICKY
-                  }
-                  if (!running) startFilter()
+                  if (intent?.action == "STOP") { stopFilter(); stopSelf(); return START_NOT_STICKY }
+                  if (!isRunning) startFilter()
                   return START_STICKY
               }
 
               private fun startFilter() {
-                  running = true
-                  startForeground(1, notification("Filtering active — Home×3 to pause"))
-                  if (!DaemonInstaller.isRunning(this)) {
-                      Thread {
-                          try {
-                              proc = DaemonInstaller.launchDaemon(this)
-                              proc!!.inputStream.bufferedReader().forEachLine { }
-                          } catch (e: Exception) {
-                              running = false; stopSelf()
-                          }
-                      }.start()
-                  }
+                  isRunning = true
+                  val nm = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
+                  nm.createNotificationChannel(
+                      NotificationChannel("ib", "Ghostblock", NotificationManager.IMPORTANCE_LOW))
+                  startForeground(1, NotificationCompat.Builder(this, "ib")
+                      .setContentTitle("Ghostblock")
+                      .setContentText("Filtering active. Home x3 to stop")
+                      .setSmallIcon(android.R.drawable.ic_lock_idle_lock)
+                      .setOngoing(true).build())
+                  ProfileManager.ensureDefault(this)
+                  ProfileManager.activate(this, "default")
+                  val hb = File(filesDir, "heartbeat")
                   hbThread = Thread {
-                      val hb
+                      try {
+                          while (isRunning) {
+                              hb.writeText(System.currentTimeMillis().toString())
+                              Thread.sleep(30_000)
+                          }
+                      } catch (_: Exception) {}
+                  }.also { it.start() }
+                  registerReceiver(screen, IntentFilter().apply {
+                      addAction(Intent.ACTION_SCREEN_ON)
+                      addAction(Intent.ACTION_SCREEN_OFF)
+                  })
+                  screenOn = (getSystemService(POWER_SERVICE) as PowerManager).isInteractive
+                  startDaemon()
+              }
+
+              private fun startDaemon() = queue.execute {
+                  if (!isRunning || !screenOn || proc != null) return@execute
+                  try {
+                      val p = DaemonInstaller.launchDaemon(this)
+                      proc = p
+                      Thread {
+                          try { p.inputStream.bufferedReader().forEachLine { } } catch (_: Exception) {}
+                          ended(p)  // Home x3 or daemon error
+                      }.start()
+                  } catch (_: Exception) { ended(null) }
+              }
+
+              private fun ended(p: Process?) {
+                  Handler(Looper.getMainLooper()).post {
+                      if (isRunning && proc === p) { stopFilter(); stopForeground(true); stopSelf() }
+                  }
+              }
+
+              private fun stopDaemon() = queue.execute {
+                  val old = proc
+                  proc = null
+                  try { DaemonInstaller.runSu("killall inputblockerd") } catch (_: Exception) {}
+                  old?.destroy()
+              }
+
+              private fun stopFilter() {
+                  isRunning = false
+                  hbThread?.interrupt()
+                  try { unregisterReceiver(screen) } catch (_: Exception) {}
+                  stopDaemon()
+                  File(filesDir, "heartbeat").delete()
+              }
+
+              override fun onDestroy() { if (isRunning) stopFilter(); super.onDestroy() }
+          }
+          EOF
+
+          cat > $K/MainActivity.kt <<'EOF'
+          package com.inputblocker.root
+
+          import android.content.Context
+          import android.content.Intent
+          import android.os.*
+          import android.widget.*
+          import androidx.appcompat.app.AppCompatActivity
+
+          class MainActivity : AppCompatActivity() {
+              private val handler = Handler(Looper.getMainLooper())
+              private val refresh = object : Runnable {
+                  override fun run() {
+                      val on = FilterService.isRunning
+                      findViewById<TextView>(R.id.status).text = if (on) "Running (Home x3 to stop)" else "Stopped"
+                      findViewById<Button>(R.id.toggle).text = if (on) "Stop" else "Start"
+                      handler.postDelayed(this, 1000)
+                  }
+              }
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  setContentView(R.layout.activity_main)
+                  ProfileManager.ensureDefault(this)
+                  findViewById<Button>(R.id.toggle).setOnClickListener {
+                      val i = Intent(this, FilterService::class.java)
+                      if (FilterService.isRunning) i.action = "STOP"
+                      startService(i)
+                  }
+                  val prefs = getSharedPreferences("ib", Context.MODE_PRIVATE)
+                  val boot = findViewById<CheckBox>(R.id.boot_check)
+                  boot.isChecked = prefs.getBoolean("boot_start", false)
+                  boot.setOnCheckedChangeListener { _, c -> prefs.edit().putBoolean("boot_start", c).apply() }
+                  findViewById<Button>(R.id.editor).setOnClickListener {
+                      startActivity(Intent(this, RegionEditorActivity::class.java))
+                  }
+                  findViewById<Button>(R.id.log).setOnClickListener {
+                      startActivity(Intent(this, GhostLogActivity::class.java))
+                  }
+              }
+
+              override fun onResume() { super.onResume(); handler.post(refresh) }
+              override fun onPause() { handler.removeCallbacks(refresh); super.onPause() }
+          }
+          EOF
+
+          python3 - <<'EOF'
+          w='android:layout_width="match_parent" android:layout_height="wrap_content"'
+          btn=''.join(f'    <Button android:id="@+id/{i}" {w} android:text="{t}"/>\n' for i,t in [('toggle','Start'),('editor','Region Editor'),('log','Ghost Log')])
+          open('app/src/main/res/layout/activity_main.xml','w').write(f'''<?xml version="1.0" encoding="utf-8"?>
+          <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+              android:orientation="vertical" android:padding="16dp"
+              android:layout_width="match_parent" android:layout_height="match_parent">
+              <TextView android:id="@+id/status" {w} android:textSize="18sp" android:padding="8dp"/>
+              <CheckBox android:id="@+id/boot_check" {w} android:text="Notify on boot"/>
+          {btn}</LinearLayout>
+          ''')
+          EOF
+          echo "fixes applied"
+          FIX_END
+          cat > /tmp/run.py <<'RUN_END'
+          import os, subprocess, sys, yaml
+          def git(*a):
+              return subprocess.run(['git', *a], capture_output=True, text=True).stdout
+          def find(text):
+              try:
+                  for job in yaml.safe_load(text)['jobs'].values():
+                      if any(str(x.get('name', '')).startswith('Rename package') for x in job['steps']):
+                          return job['steps']
+              except Exception:
+                  return None
+          # Newest committed workflow that still has the original steps
+          steps = None
+          for c in git('log', '--format=%H', '--', '.github/workflows').split():
+              for f in git('ls-tree', '-r', '--name-only', c, '--', '.github/workflows').splitlines():
+                  steps = steps or find(git('show', c + ':' + f))
+              if steps:
+                  break
+          if not steps:
+              sys.exit('Original workflow not found in git history')
+          env = dict(os.environ)
+          def sh(cmd):
+              subprocess.run(['bash', '-e', '-c', cmd], check=True, env=env)
+              for line in open(env['GITHUB_ENV']):
+                  if '=' in line:
+                      k, v = line.rstrip('\n').split('=', 1)
+                      env[k] = v
+          for s in steps:
+              name = str(s.get('name', ''))
+              if 'run' not in s or name == 'Apply v4 fixes':
+                  continue
+              if name.startswith('Rename package'):
+                  print('=== Apply fixes ===', flush=True)
+                  sh('bash /tmp/fix.sh')
+              print('=== ' + name + ' ===', flush=True)
+              sh(s['run'])
+          RUN_END
+          python3 -c 'import yaml' || pip install pyyaml
+          python3 /tmp/run.py
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Ghostblock-debug-apk-v1
+          path: app/build/outputs/apk/debug/*.apk
+          if-no-files-found: error
