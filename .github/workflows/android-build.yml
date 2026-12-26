@@ -460,33 +460,64 @@ jobs:
           cat > $K/MainActivity.kt <<'EOF'
           package com.inputblocker.root
 
+          import android.Manifest
           import android.content.Context
           import android.content.Intent
+          import android.net.Uri
           import android.os.*
+          import android.provider.Settings
           import android.widget.*
+          import androidx.appcompat.app.AlertDialog
           import androidx.appcompat.app.AppCompatActivity
 
           class MainActivity : AppCompatActivity() {
               private val handler = Handler(Looper.getMainLooper())
+              private val prefs by lazy { getSharedPreferences("ib", Context.MODE_PRIVATE) }
+              private fun overlay(): Boolean = prefs.getString("mode", "root") == "overlay"
+              private fun running(): Boolean = FilterService.isRunning || OverlayService.isRunning
               private val refresh = object : Runnable {
                   override fun run() {
-                      val on = FilterService.isRunning
-                      findViewById<TextView>(R.id.status).text = if (on) "Running (Home x3 to stop)" else "Stopped"
-                      findViewById<Button>(R.id.toggle).text = if (on) "Stop" else "Start"
+                      val name = if (overlay()) "Overlay" else "Root"
+                      findViewById<TextView>(R.id.status).text = name + if (running()) " mode: Running" else " mode: Stopped"
+                      findViewById<Button>(R.id.toggle).text = if (running()) "Stop" else "Start"
+                      findViewById<Button>(R.id.mode).text = "Mode: $name (change)"
                       handler.postDelayed(this, 1000)
                   }
+              }
+
+              private fun chooseMode() {
+                  AlertDialog.Builder(this)
+                      .setTitle("Choose mode")
+                      .setItems(arrayOf("Root: ghost filter", "Overlay: no root, block area")) { _, w ->
+                          prefs.edit().putString("mode", if (w == 0) "root" else "overlay").apply()
+                      }
+                      .setCancelable(false)
+                      .show()
               }
 
               override fun onCreate(savedInstanceState: Bundle?) {
                   super.onCreate(savedInstanceState)
                   setContentView(R.layout.activity_main)
                   ProfileManager.ensureDefault(this)
-                  findViewById<Button>(R.id.toggle).setOnClickListener {
-                      val i = Intent(this, FilterService::class.java)
-                      if (FilterService.isRunning) i.action = "STOP"
-                      startService(i)
+                  if (Build.VERSION.SDK_INT >= 33)
+                      requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 1)
+                  if (!prefs.contains("mode")) chooseMode()
+                  findViewById<Button>(R.id.mode).setOnClickListener {
+                      if (running()) Toast.makeText(this, "Stop first", Toast.LENGTH_SHORT).show()
+                      else chooseMode()
                   }
-                  val prefs = getSharedPreferences("ib", Context.MODE_PRIVATE)
+                  findViewById<Button>(R.id.toggle).setOnClickListener {
+                      val root = Intent(this, FilterService::class.java)
+                      val over = Intent(this, OverlayService::class.java)
+                      when {
+                          FilterService.isRunning -> startService(root.setAction("STOP"))
+                          OverlayService.isRunning -> startService(over.setAction("STOP"))
+                          !overlay() -> startService(root)
+                          Settings.canDrawOverlays(this) -> startService(over)
+                          else -> startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                              Uri.parse("package:$packageName")))
+                      }
+                  }
                   val boot = findViewById<CheckBox>(R.id.boot_check)
                   boot.isChecked = prefs.getBoolean("boot_start", false)
                   boot.setOnCheckedChangeListener { _, c -> prefs.edit().putBoolean("boot_start", c).apply() }
@@ -505,15 +536,159 @@ jobs:
 
           python3 - <<'EOF'
           w='android:layout_width="match_parent" android:layout_height="wrap_content"'
-          btn=''.join(f'    <Button android:id="@+id/{i}" {w} android:text="{t}"/>\n' for i,t in [('toggle','Start'),('editor','Region Editor'),('log','Ghost Log')])
+          btn=''.join(f'    <Button android:id="@+id/{i}" {w} android:text="{t}"/>\n' for i,t in [('toggle','Start'),('editor','Region Editor'),('log','Ghost Log'),('mode','Mode')])
           open('app/src/main/res/layout/activity_main.xml','w').write(f'''<?xml version="1.0" encoding="utf-8"?>
           <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
               android:orientation="vertical" android:padding="16dp"
               android:layout_width="match_parent" android:layout_height="match_parent">
               <TextView android:id="@+id/status" {w} android:textSize="18sp" android:padding="8dp"/>
-              <CheckBox android:id="@+id/boot_check" {w} android:text="Notify on boot"/>
+              <CheckBox android:id="@+id/boot_check" {w} android:text="Auto start on boot"/>
           {btn}</LinearLayout>
           ''')
+          EOF
+          cat > $K/OverlayService.kt <<'EOF'
+          package com.inputblocker.root
+
+          import android.app.*
+          import android.content.Intent
+          import android.graphics.PixelFormat
+          import android.graphics.Point
+          import android.os.Handler
+          import android.os.IBinder
+          import android.os.Looper
+          import android.provider.Settings
+          import android.view.Gravity
+          import android.view.Surface
+          import android.view.View
+          import android.view.WindowManager
+          import androidx.core.app.NotificationCompat
+          import java.io.File
+
+          // No-root mode: invisible-ish windows that swallow every touch inside a region.
+          class OverlayService : Service() {
+              companion object { @Volatile var isRunning = false }
+              private val handler = Handler(Looper.getMainLooper())
+              private val views = mutableListOf<View>()
+              private var state = ""
+              private val wm by lazy { getSystemService(WINDOW_SERVICE) as WindowManager }
+              private val loop = object : Runnable {
+                  override fun run() { update(); handler.postDelayed(this, 500) }
+              }
+
+              override fun onBind(intent: Intent?): IBinder? = null
+
+              override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+                  if (intent?.action == "STOP") { stopBlocking(); stopSelf(); return START_NOT_STICKY }
+                  val nm = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
+                  nm.createNotificationChannel(
+                      NotificationChannel("ib", "Ghostblock", NotificationManager.IMPORTANCE_LOW))
+                  val stop = PendingIntent.getService(this, 1,
+                      Intent(this, OverlayService::class.java).setAction("STOP"), PendingIntent.FLAG_IMMUTABLE)
+                  startForeground(2, NotificationCompat.Builder(this, "ib")
+                      .setContentTitle("Ghostblock overlay")
+                      .setContentText("Blocking regions")
+                      .setSmallIcon(android.R.drawable.ic_lock_idle_lock)
+                      .addAction(0, "Stop", stop)
+                      .setOngoing(true).build())
+                  if (!Settings.canDrawOverlays(this)) { stopSelf(); return START_NOT_STICKY }
+                  if (!isRunning) {
+                      isRunning = true
+                      File(filesDir, "editing").delete()
+                      ProfileManager.ensureDefault(this)
+                      ProfileManager.activate(this, "default")
+                      handler.post(loop)
+                  }
+                  return START_STICKY
+              }
+
+              @Suppress("DEPRECATION")
+              private fun update() {
+                  val conf = ProfileManager.activeConf(this)
+                  val size = Point()
+                  wm.defaultDisplay.getRealSize(size)
+                  val rot = wm.defaultDisplay.rotation
+                  val editing = File(filesDir, "editing").exists()
+                  val now = "$rot,${size.x},${size.y},$editing,${conf.lastModified()},${conf.length()}"
+                  if (now == state) return
+                  state = now
+                  clear()
+                  if (editing) return
+                  fun turn(x: Float, y: Float): Pair<Float, Float> = when (rot) {
+                      Surface.ROTATION_90 -> y to 1f - x
+                      Surface.ROTATION_180 -> 1f - x to 1f - y
+                      Surface.ROTATION_270 -> 1f - y to x
+                      else -> x to y
+                  }
+                  for (r in Profile.load(conf).regions) {
+                      if (r.isExclude) continue
+                      val (ax, ay) = turn(r.x1, r.y1)
+                      val (bx, by) = turn(r.x2, r.y2)
+                      val lp = WindowManager.LayoutParams(
+                          (kotlin.math.abs(bx - ax) * size.x).toInt().coerceAtLeast(1),
+                          (kotlin.math.abs(by - ay) * size.y).toInt().coerceAtLeast(1),
+                          WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                          WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                              WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
+                              WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                              WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+                          PixelFormat.TRANSLUCENT)
+                      lp.gravity = Gravity.TOP or Gravity.LEFT
+                      lp.x = (minOf(ax, bx) * size.x).toInt()
+                      lp.y = (minOf(ay, by) * size.y).toInt()
+                      val v = View(this)
+                      v.setBackgroundColor(0x22FF0000)
+                      v.setOnTouchListener { _, _ -> true }
+                      try { wm.addView(v, lp); views.add(v) } catch (_: Exception) {}
+                  }
+              }
+
+              private fun clear() {
+                  views.forEach { try { wm.removeView(it) } catch (_: Exception) {} }
+                  views.clear()
+              }
+
+              private fun stopBlocking() {
+                  isRunning = false
+                  handler.removeCallbacks(loop)
+                  clear()
+                  state = ""
+              }
+
+              override fun onDestroy() { stopBlocking(); super.onDestroy() }
+          }
+          EOF
+
+          cat > $K/BootReceiver.kt <<'EOF'
+          package com.inputblocker.root
+
+          import android.content.BroadcastReceiver
+          import android.content.Context
+          import android.content.Intent
+          import androidx.core.content.ContextCompat
+
+          class BootReceiver : BroadcastReceiver() {
+              override fun onReceive(context: Context, intent: Intent?) {
+                  val prefs = context.getSharedPreferences("ib", Context.MODE_PRIVATE)
+                  if (!prefs.getBoolean("boot_start", false)) return
+                  val cls = if (prefs.getString("mode", "root") == "overlay") OverlayService::class.java
+                            else FilterService::class.java
+                  try { ContextCompat.startForegroundService(context, Intent(context, cls)) }
+                  catch (_: Exception) {}
+              }
+          }
+          EOF
+
+          python3 - <<'EOF'
+          def edit(path, old, new):
+              t = open(path).read()
+              assert old in t, path + ': ' + old
+              open(path, 'w').write(t.replace(old, new, 1))
+          m = 'app/src/main/AndroidManifest.xml'
+          edit(m, '<application', '<uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW"/>\n    <application')
+          edit(m, '</application>', '    <service android:name=".OverlayService" android:foregroundServiceType="dataSync" android:exported="false"/>\n    </application>')
+          edit('app/src/main/java/com/inputblocker/root/RegionEditorActivity.kt',
+               'setContentView(R.layout.activity_region_editor)',
+               'setContentView(R.layout.activity_region_editor)\n        window.decorView.systemUiVisibility = 5894')
           EOF
           echo "fixes applied"
           FIX_END
