@@ -1,5 +1,4 @@
 name: Build Ghostblock
-
 on:
   workflow_dispatch:
   push:
@@ -13,592 +12,88 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '17'
-
       - uses: gradle/actions/setup-gradle@v3
         with:
           gradle-version: '8.1'
 
-      - name: Build with fixes
+      - name: Build v5
         run: |
-          cat > /tmp/fix.sh <<'FIX_END'
-          #!/usr/bin/env bash
-          # Run from repo root, BEFORE the package rename step.
+          cat > /tmp/fix5.sh <<'FIX5_END'
           set -euo pipefail
-          C=app/src/main/cpp
           K=app/src/main/java/com/inputblocker/root
+          R=app/src/main/res
+          mkdir -p $R/xml
 
-          cat > $C/filter.hpp <<'EOF'
-          #pragma once
-          #include "devices.hpp"
-          #include "config.hpp"
-          #include <chrono>
-          #include <vector>
-          #include <string>
-
-          static inline int64_t now_ms() {
-              using namespace std::chrono;
-              return duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();
-          }
-
-          enum Verdict { WAIT, PASS, BLOCK };
-
-          struct SlotState {
-              int id = -1;
-              int val[64] = {0};
-              bool has[64] = {false};
-              Verdict v = WAIT;
-              bool emitted = false, logged = false;
-              int64_t down = 0;
-              int max_dur = 0;
-          };
-
-          class Filter {
-              std::vector<Region> regions;
-              int xmax = 1, ymax = 1, pmax = 1;
-              bool has_p = false, touching = false;
-              SlotState slots[32];
-              int cur = 0;
-              std::string log_path;
-
-              static void send(int fd, int type, int code, int value) {
-                  struct input_event e = {};
-                  e.type = type; e.code = code; e.value = value;
-                  write(fd, &e, sizeof(e));
-              }
-              void log_ghost(SlotState& s) {
-                  if (s.logged) return;
-                  s.logged = true;
-                  FILE* f = fopen(log_path.c_str(), "a");
-                  if (!f) return;
-                  if (ftell(f) > 200000) { fclose(f); f = fopen(log_path.c_str(), "w"); if (!f) return; }
-                  fprintf(f, "%.4f,%.4f\n", (float)s.val[ABS_MT_POSITION_X] / xmax,
-                          (float)s.val[ABS_MT_POSITION_Y] / ymax);
-                  fclose(f);
-              }
-              // Only touches that START inside a region are filtered.
-              void judge(SlotState& s) {
-                  float x = (float)s.val[ABS_MT_POSITION_X] / xmax;
-                  float y = (float)s.val[ABS_MT_POSITION_Y] / ymax;
-                  float p = (float)s.val[ABS_MT_PRESSURE] / pmax;
-                  for (const auto& r : regions)
-                      if (r.is_exclude && in_region(r, x, y)) { s.v = PASS; return; }
-                  int dur = 0;
-                  for (const auto& r : regions) {
-                      if (r.is_exclude || !in_region(r, x, y)) continue;
-                      if (r.min_pressure >= 0.99f) { s.v = BLOCK; log_ghost(s); return; }
-                      if (has_p && p < r.min_pressure) return;  // stay WAIT
-                      if (r.max_duration > 0) dur = r.max_duration;
-                  }
-                  s.v = PASS;
-                  s.max_dur = dur;
-              }
-              void release(int ufd, int i) {
-                  send(ufd, EV_ABS, ABS_MT_SLOT, i);
-                  send(ufd, EV_ABS, ABS_MT_TRACKING_ID, -1);
-                  slots[i].emitted = false;
-              }
-              void frame(int ufd, bool passthrough) {
-                  bool any = false;
-                  for (int i = 0; i < 32; i++) {
-                      SlotState& s = slots[i];
-                      if (s.id < 0) {
-                          if (s.emitted) release(ufd, i);
-                          continue;
-                      }
-                      if (passthrough) { s.v = PASS; s.max_dur = 0; }
-                      else if (s.v == WAIT) judge(s);
-                      if (s.v == PASS && s.max_dur > 0 && now_ms() - s.down > s.max_dur) {
-                          s.v = BLOCK; log_ghost(s);
-                      }
-                      if (s.v != PASS) {
-                          if (s.emitted) release(ufd, i);
-                          continue;
-                      }
-                      send(ufd, EV_ABS, ABS_MT_SLOT, i);
-                      send(ufd, EV_ABS, ABS_MT_TRACKING_ID, s.id);
-                      for (int c = ABS_MT_TOUCH_MAJOR; c < 64; c++)
-                          if (c != ABS_MT_TRACKING_ID && s.has[c]) send(ufd, EV_ABS, c, s.val[c]);
-                      s.emitted = true;
-                      any = true;
-                  }
-                  if (any != touching) { send(ufd, EV_KEY, BTN_TOUCH, any); touching = any; }
-                  send(ufd, EV_SYN, SYN_REPORT, 0);
-              }
-
-          public:
-              void configure(const Config& c, int xm, int ym, int pm, bool hp) {
-                  regions = c.regions;
-                  xmax = xm > 0 ? xm : 1; ymax = ym > 0 ? ym : 1; pmax = pm > 0 ? pm : 1;
-                  has_p = hp;
-              }
-              void set_log_path(const std::string& p) { log_path = p; }
-
-              void process(const struct input_event& e, int ufd, bool passthrough) {
-                  if (e.type == EV_SYN && e.code == SYN_REPORT) { frame(ufd, passthrough); return; }
-                  if (e.type == EV_KEY) {
-                      if (e.code != BTN_TOUCH) send(ufd, EV_KEY, e.code, e.value);
-                      return;
-                  }
-                  if (e.type != EV_ABS) return;
-                  if (e.code == ABS_MT_SLOT) { if (e.value >= 0 && e.value < 32) cur = e.value; return; }
-                  SlotState& s = slots[cur];
-                  if (e.code == ABS_MT_TRACKING_ID) {
-                      if (e.value >= 0) {
-                          if (s.id >= 0 && s.v != PASS) log_ghost(s);
-                          s.v = WAIT; s.logged = false; s.down = now_ms(); s.max_dur = 0;
-                      } else if (s.id >= 0 && s.v == WAIT) log_ghost(s);
-                      s.id = e.value;
-                      return;
-                  }
-                  if (e.code >= ABS_MT_TOUCH_MAJOR && e.code < 64) { s.val[e.code] = e.value; s.has[e.code] = true; }
-              }
-          };
+          cat > $R/xml/a11y.xml <<'EOF'
+          <accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
+              android:accessibilityFeedbackType="feedbackGeneric"
+              android:accessibilityFlags="flagRequestFilterKeyEvents"
+              android:canRequestFilterKeyEvents="true"
+              android:description="@string/a11y_desc"/>
+          EOF
+          cat > $R/values/a11y.xml <<'EOF'
+          <resources>
+              <string name="a11y_desc">Blocks ghost touch areas. Press Volume Down 3 times to turn off.</string>
+          </resources>
           EOF
 
-          cat > /tmp/main.cpp <<'EOF'
-          #include "devices.hpp"
-          #include "config.hpp"
-          #include "filter.hpp"
-          #include <poll.h>
-          #include <csignal>
-          #include <sys/stat.h>
-
-          static volatile sig_atomic_t g_run = 1;
-          static void on_sig(int) { g_run = 0; }
-          static std::string dir_of(const std::string& p) { return p.substr(0, p.rfind('/') + 1); }
-          static std::string ASSET_KL;
-          static const char* OUT_KL = "/data/system/devices/keylayout/InputBlocker_Virtual_Touch.kl";
-
-          static int64_t file_mtime(const std::string& p) {
-              struct stat st;
-              if (stat(p.c_str(), &st) != 0) return -1;
-              return (int64_t)st.st_mtime * 1000 + st.st_mtim.tv_nsec / 1000000;
-          }
-
-          //KEYLAYOUT
-
-          int main(int argc, char** argv) {
-              std::string cfg_path, log_path, hb_path, a;
-              for (int i = 1; i + 1 < argc; i++) {
-                  a = argv[i];
-                  if (a == "--config") cfg_path = argv[++i];
-                  else if (a == "--log") log_path = argv[++i];
-                  else if (a == "--heartbeat") hb_path = argv[++i];
-              }
-              if (cfg_path.empty() || log_path.empty() || hb_path.empty()) return 2;
-              ASSET_KL = dir_of(hb_path) + "InputBlocker_Virtual_Touch.kl";
-              const std::string editing = dir_of(hb_path) + "editing";
-              signal(SIGTERM, on_sig);
-              signal(SIGINT, on_sig);
-              unlink(editing.c_str());
-
-              DeviceInfo touch = find_touchscreen();
-              if (touch.fd < 0) return 3;
-              install_keylayout(touch.fd);
-
-              // Open home-key devices before the virtual device exists, so it is never picked.
-              std::vector<struct pollfd> fds = {{touch.fd, POLLIN, 0}};
-              DIR* d = opendir("/dev/input");
-              while (d) {
-                  struct dirent* en = readdir(d);
-                  if (!en) { closedir(d); break; }
-                  if (strncmp(en->d_name, "event", 5) != 0) continue;
-                  std::string path = std::string("/dev/input/") + en->d_name;
-                  if (path == touch.path) continue;
-                  int fd = open(path.c_str(), O_RDONLY | O_NONBLOCK);
-                  if (fd < 0) continue;
-                  unsigned long keys[32] = {0};
-                  ioctl(fd, EVIOCGBIT(EV_KEY, sizeof(keys)), keys);
-                  if (has_bit(keys, KEY_HOME) || has_bit(keys, KEY_HOMEPAGE)) fds.push_back({fd, POLLIN, 0});
-                  else close(fd);
-              }
-
-              int ufd = create_uinput_from_touch(touch.fd);
-              if (ufd < 0) return 4;
-              usleep(200 * 1000);
-              if (ioctl(touch.fd, EVIOCGRAB, 1) < 0) return 5;
-
-              Config cfg;
-              Filter filter;
-              filter.set_log_path(log_path);
-              int64_t cfg_m = -2, hb_m = file_mtime(hb_path), hb_seen = now_ms(), checked = 0, home_last = 0;
-              int homes = 0;
-              bool pass = false;
-
-              while (g_run) {
-                  if (now_ms() - checked >= 500) {
-                      checked = now_ms();
-                      int64_t m = file_mtime(cfg_path);
-                      if (m != cfg_m) {
-                          cfg_m = m;
-                          cfg.load(cfg_path);
-                          filter.configure(cfg, touch.abs_x_max, touch.abs_y_max,
-                                           touch.abs_pressure_max, touch.has_pressure);
-                      }
-                      pass = access(editing.c_str(), F_OK) == 0;
-                      int64_t h = file_mtime(hb_path);
-                      if (h != hb_m) { hb_m = h; hb_seen = now_ms(); }
-                      if (now_ms() - hb_seen > 90000 || access(argv[0], F_OK) != 0) break;
-                  }
-                  if (poll(fds.data(), fds.size(), 100) <= 0) continue;
-                  for (size_t k = 0; k < fds.size(); k++) {
-                      if (!(fds[k].revents & POLLIN)) continue;
-                      struct input_event ev[64];
-                      ssize_t n = read(fds[k].fd, ev, sizeof(ev));
-                      for (int i = 0; i < (int)(n / (ssize_t)sizeof(ev[0])); i++) {
-                          if (k == 0) filter.process(ev[i], ufd, pass);
-                          if (ev[i].type == EV_KEY && ev[i].value == 1 &&
-                              (ev[i].code == KEY_HOME || ev[i].code == KEY_HOMEPAGE)) {
-                              homes = now_ms() - home_last < 1500 ? homes + 1 : 1;
-                              home_last = now_ms();
-                              if (homes >= 3) g_run = 0;  // Home x3 = stop
-                          }
-                      }
-                  }
-              }
-              ioctl(touch.fd, EVIOCGRAB, 0);
-              ioctl(ufd, UI_DEV_DESTROY);
-              close(ufd);
-              for (auto& p : fds) close(p.fd);
-              return 0;
-          }
-          EOF
-          python3 - <<'EOF'
-          p='app/src/main/cpp/main.cpp'
-          old=open(p).read()
-          kl=old[old.index('static void install_keylayout'):old.index('int main(')]
-          new=open('/tmp/main.cpp').read().replace('//KEYLAYOUT',kl.rstrip().replace('ASSET_KL, "r"','ASSET_KL.c_str(), "r"'))
-          open(p,'w').write(new)
-          EOF
-
-          cat > $K/GhostLog.kt <<'EOF'
-          package com.inputblocker.root
-
-          import android.content.Context
-          import java.io.File
-
-          object GhostLog {
-              fun file(ctx: Context) = File(ctx.filesDir, "blocklog.txt")
-
-              // The app must own the file; the root daemon only appends to it.
-              fun prepare(ctx: Context) {
-                  try {
-                      val f = file(ctx)
-                      if (f.exists() && !(f.canRead() && f.canWrite())) f.delete()
-                      f.createNewFile()
-                  } catch (_: Exception) {}
-              }
-
-              fun read(ctx: Context): List<Pair<Float, Float>> = try {
-                  val last = ArrayDeque<Pair<Float, Float>>()
-                  file(ctx).forEachLine { line ->
-                      val p = line.split(",")
-                      val x = p.getOrNull(0)?.toFloatOrNull()
-                      val y = p.getOrNull(1)?.toFloatOrNull()
-                      if (x != null && y != null) {
-                          last.addLast(x to y)
-                          if (last.size > 500) last.removeFirst()
-                      }
-                  }
-                  last.toList()
-              } catch (_: Exception) { emptyList() }
-
-              fun clear(ctx: Context) {
-                  try { file(ctx).delete() } catch (_: Exception) {}
-                  prepare(ctx)
-              }
-          }
-          EOF
-
-          cat > $K/DaemonInstaller.kt <<'EOF'
-          package com.inputblocker.root
-
-          import android.content.Context
-          import android.os.Build
-          import java.io.File
-
-          object DaemonInstaller {
-              private fun copy(ctx: Context, asset: String, name: String): File {
-                  val f = File(ctx.filesDir, name)
-                  f.delete()
-                  ctx.assets.open(asset).use { i -> f.outputStream().use { i.copyTo(it) } }
-                  return f
-              }
-
-              fun runSu(cmd: String) {
-                  val p = ProcessBuilder("su", "-c", cmd).redirectErrorStream(true).start()
-                  p.inputStream.bufferedReader().readText()
-                  p.waitFor()
-              }
-
-              fun launchDaemon(ctx: Context): Process {
-                  runSu("killall inputblockerd; sleep 0.3")
-                  val arm64 = Build.SUPPORTED_ABIS.any { it.startsWith("arm64") }
-                  val exe = copy(ctx, if (arm64) "inputblockerd-arm64" else "inputblockerd-armv7", "inputblockerd")
-                  exe.setExecutable(true, false)
-                  copy(ctx, "InputBlocker_Virtual_Touch.kl", "InputBlocker_Virtual_Touch.kl")
-                  GhostLog.prepare(ctx)
-                  val d = ctx.filesDir.absolutePath
-                  return ProcessBuilder("su", "-c", "exec $d/inputblockerd --config $d/active.conf " +
-                      "--log $d/blocklog.txt --heartbeat $d/heartbeat").redirectErrorStream(true).start()
-              }
-          }
-          EOF
-
-          cat > $K/FilterService.kt <<'EOF'
-          package com.inputblocker.root
-
-          import android.app.*
-          import android.content.BroadcastReceiver
-          import android.content.Context
-          import android.content.Intent
-          import android.content.IntentFilter
-          import android.os.Handler
-          import android.os.IBinder
-          import android.os.Looper
-          import android.os.PowerManager
-          import androidx.core.app.NotificationCompat
-          import java.io.File
-          import java.util.concurrent.Executors
-
-          class FilterService : Service() {
-              companion object {
-                  @Volatile var isRunning = false
-                  // One queue, so daemon start and stop can never overlap.
-                  private val queue = Executors.newSingleThreadExecutor()
-              }
-              @Volatile private var proc: Process? = null
-              @Volatile private var screenOn = true
-              private var hbThread: Thread? = null
-
-              private val screen = object : BroadcastReceiver() {
-                  override fun onReceive(c: Context, i: Intent) {
-                      screenOn = i.action == Intent.ACTION_SCREEN_ON
-                      if (screenOn) startDaemon() else stopDaemon()
-                  }
-              }
-
-              override fun onBind(intent: Intent?): IBinder? = null
-
-              override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-                  if (intent?.action == "STOP") { stopFilter(); stopSelf(); return START_NOT_STICKY }
-                  if (!isRunning) startFilter()
-                  return START_STICKY
-              }
-
-              private fun startFilter() {
-                  isRunning = true
-                  val nm = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
-                  nm.createNotificationChannel(
-                      NotificationChannel("ib", "Ghostblock", NotificationManager.IMPORTANCE_LOW))
-                  startForeground(1, NotificationCompat.Builder(this, "ib")
-                      .setContentTitle("Ghostblock")
-                      .setContentText("Filtering active. Home x3 to stop")
-                      .setSmallIcon(android.R.drawable.ic_lock_idle_lock)
-                      .setOngoing(true).build())
-                  ProfileManager.ensureDefault(this)
-                  ProfileManager.activate(this, "default")
-                  val hb = File(filesDir, "heartbeat")
-                  hbThread = Thread {
-                      try {
-                          while (isRunning) {
-                              hb.writeText(System.currentTimeMillis().toString())
-                              Thread.sleep(30_000)
-                          }
-                      } catch (_: Exception) {}
-                  }.also { it.start() }
-                  registerReceiver(screen, IntentFilter().apply {
-                      addAction(Intent.ACTION_SCREEN_ON)
-                      addAction(Intent.ACTION_SCREEN_OFF)
-                  })
-                  screenOn = (getSystemService(POWER_SERVICE) as PowerManager).isInteractive
-                  startDaemon()
-              }
-
-              private fun startDaemon() = queue.execute {
-                  if (!isRunning || !screenOn || proc != null) return@execute
-                  try {
-                      val p = DaemonInstaller.launchDaemon(this)
-                      proc = p
-                      Thread {
-                          try { p.inputStream.bufferedReader().forEachLine { } } catch (_: Exception) {}
-                          ended(p)  // Home x3 or daemon error
-                      }.start()
-                  } catch (_: Exception) { ended(null) }
-              }
-
-              private fun ended(p: Process?) {
-                  Handler(Looper.getMainLooper()).post {
-                      if (isRunning && proc === p) { stopFilter(); stopForeground(true); stopSelf() }
-                  }
-              }
-
-              private fun stopDaemon() = queue.execute {
-                  val old = proc
-                  proc = null
-                  try { DaemonInstaller.runSu("killall inputblockerd") } catch (_: Exception) {}
-                  old?.destroy()
-              }
-
-              private fun stopFilter() {
-                  isRunning = false
-                  hbThread?.interrupt()
-                  try { unregisterReceiver(screen) } catch (_: Exception) {}
-                  stopDaemon()
-                  File(filesDir, "heartbeat").delete()
-              }
-
-              override fun onDestroy() { if (isRunning) stopFilter(); super.onDestroy() }
-          }
-          EOF
-
-          cat > $K/MainActivity.kt <<'EOF'
-          package com.inputblocker.root
-
-          import android.Manifest
-          import android.content.Context
-          import android.content.Intent
-          import android.net.Uri
-          import android.os.*
-          import android.provider.Settings
-          import android.widget.*
-          import androidx.appcompat.app.AlertDialog
-          import androidx.appcompat.app.AppCompatActivity
-
-          class MainActivity : AppCompatActivity() {
-              private val handler = Handler(Looper.getMainLooper())
-              private val prefs by lazy { getSharedPreferences("ib", Context.MODE_PRIVATE) }
-              private fun overlay(): Boolean = prefs.getString("mode", "root") == "overlay"
-              private fun running(): Boolean = FilterService.isRunning || OverlayService.isRunning
-              private val refresh = object : Runnable {
-                  override fun run() {
-                      val name = if (overlay()) "Overlay" else "Root"
-                      findViewById<TextView>(R.id.status).text = name + if (running()) " mode: Running" else " mode: Stopped"
-                      findViewById<Button>(R.id.toggle).text = if (running()) "Stop" else "Start"
-                      findViewById<Button>(R.id.mode).text = "Mode: $name (change)"
-                      handler.postDelayed(this, 1000)
-                  }
-              }
-
-              private fun chooseMode() {
-                  AlertDialog.Builder(this)
-                      .setTitle("Choose mode")
-                      .setItems(arrayOf("Root: ghost filter", "Overlay: no root, block area")) { _, w ->
-                          prefs.edit().putString("mode", if (w == 0) "root" else "overlay").apply()
-                      }
-                      .setCancelable(false)
-                      .show()
-              }
-
-              override fun onCreate(savedInstanceState: Bundle?) {
-                  super.onCreate(savedInstanceState)
-                  setContentView(R.layout.activity_main)
-                  ProfileManager.ensureDefault(this)
-                  if (Build.VERSION.SDK_INT >= 33)
-                      requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 1)
-                  if (!prefs.contains("mode")) chooseMode()
-                  findViewById<Button>(R.id.mode).setOnClickListener {
-                      if (running()) Toast.makeText(this, "Stop first", Toast.LENGTH_SHORT).show()
-                      else chooseMode()
-                  }
-                  findViewById<Button>(R.id.toggle).setOnClickListener {
-                      val root = Intent(this, FilterService::class.java)
-                      val over = Intent(this, OverlayService::class.java)
-                      when {
-                          FilterService.isRunning -> startService(root.setAction("STOP"))
-                          OverlayService.isRunning -> startService(over.setAction("STOP"))
-                          !overlay() -> startService(root)
-                          Settings.canDrawOverlays(this) -> startService(over)
-                          else -> startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
-                              Uri.parse("package:$packageName")))
-                      }
-                  }
-                  val boot = findViewById<CheckBox>(R.id.boot_check)
-                  boot.isChecked = prefs.getBoolean("boot_start", false)
-                  boot.setOnCheckedChangeListener { _, c -> prefs.edit().putBoolean("boot_start", c).apply() }
-                  findViewById<Button>(R.id.editor).setOnClickListener {
-                      startActivity(Intent(this, RegionEditorActivity::class.java))
-                  }
-                  findViewById<Button>(R.id.log).setOnClickListener {
-                      startActivity(Intent(this, GhostLogActivity::class.java))
-                  }
-              }
-
-              override fun onResume() { super.onResume(); handler.post(refresh) }
-              override fun onPause() { handler.removeCallbacks(refresh); super.onPause() }
-          }
-          EOF
-
-          python3 - <<'EOF'
-          w='android:layout_width="match_parent" android:layout_height="wrap_content"'
-          btn=''.join(f'    <Button android:id="@+id/{i}" {w} android:text="{t}"/>\n' for i,t in [('toggle','Start'),('editor','Region Editor'),('log','Ghost Log'),('mode','Mode')])
-          open('app/src/main/res/layout/activity_main.xml','w').write(f'''<?xml version="1.0" encoding="utf-8"?>
-          <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
-              android:orientation="vertical" android:padding="16dp"
-              android:layout_width="match_parent" android:layout_height="match_parent">
-              <TextView android:id="@+id/status" {w} android:textSize="18sp" android:padding="8dp"/>
-              <CheckBox android:id="@+id/boot_check" {w} android:text="Auto start on boot"/>
-          {btn}</LinearLayout>
-          ''')
-          EOF
           cat > $K/OverlayService.kt <<'EOF'
           package com.inputblocker.root
 
-          import android.app.*
-          import android.content.Intent
+          import android.accessibilityservice.AccessibilityService
+          import android.content.Context
           import android.graphics.PixelFormat
           import android.graphics.Point
-          import android.os.Handler
-          import android.os.IBinder
-          import android.os.Looper
-          import android.provider.Settings
-          import android.view.Gravity
-          import android.view.Surface
-          import android.view.View
-          import android.view.WindowManager
-          import androidx.core.app.NotificationCompat
+          import android.os.*
+          import android.view.*
+          import android.view.accessibility.AccessibilityEvent
+          import android.widget.Toast
           import java.io.File
 
-          // No-root mode: invisible-ish windows that swallow every touch inside a region.
-          class OverlayService : Service() {
-              companion object { @Volatile var isRunning = false }
+          class OverlayService : AccessibilityService() {
+              companion object {
+                  @Volatile var connected = false
+                  fun isOn(c: Context) = c.getSharedPreferences("ib", 0).getBoolean("overlay_on", false)
+                  fun setOn(c: Context, on: Boolean) =
+                      c.getSharedPreferences("ib", 0).edit().putBoolean("overlay_on", on).apply()
+              }
               private val handler = Handler(Looper.getMainLooper())
               private val views = mutableListOf<View>()
               private var state = ""
+              private var presses = 0
+              private var lastPress = 0L
               private val wm by lazy { getSystemService(WINDOW_SERVICE) as WindowManager }
               private val loop = object : Runnable {
                   override fun run() { update(); handler.postDelayed(this, 500) }
               }
 
-              override fun onBind(intent: Intent?): IBinder? = null
+              override fun onServiceConnected() {
+                  connected = true
+                  File(filesDir, "editing").delete()
+                  handler.removeCallbacks(loop)
+                  handler.post(loop)
+              }
+              override fun onAccessibilityEvent(event: AccessibilityEvent?) {}
+              override fun onInterrupt() {}
 
-              override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-                  if (intent?.action == "STOP") { stopBlocking(); stopSelf(); return START_NOT_STICKY }
-                  val nm = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
-                  nm.createNotificationChannel(
-                      NotificationChannel("ib", "Ghostblock", NotificationManager.IMPORTANCE_LOW))
-                  val stop = PendingIntent.getService(this, 1,
-                      Intent(this, OverlayService::class.java).setAction("STOP"), PendingIntent.FLAG_IMMUTABLE)
-                  startForeground(2, NotificationCompat.Builder(this, "ib")
-                      .setContentTitle("Ghostblock overlay")
-                      .setContentText("Blocking regions")
-                      .setSmallIcon(android.R.drawable.ic_lock_idle_lock)
-                      .addAction(0, "Stop", stop)
-                      .setOngoing(true).build())
-                  if (!Settings.canDrawOverlays(this)) { stopSelf(); return START_NOT_STICKY }
-                  if (!isRunning) {
-                      isRunning = true
-                      File(filesDir, "editing").delete()
-                      ProfileManager.ensureDefault(this)
-                      ProfileManager.activate(this, "default")
-                      handler.post(loop)
+              // Emergency off: Volume Down x3
+              override fun onKeyEvent(event: KeyEvent): Boolean {
+                  if (event.keyCode == KeyEvent.KEYCODE_VOLUME_DOWN &&
+                      event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0 && isOn(this)) {
+                      val t = SystemClock.uptimeMillis()
+                      presses = if (t - lastPress < 1500) presses + 1 else 1
+                      lastPress = t
+                      if (presses >= 3) {
+                          presses = 0
+                          setOn(this, false)
+                          Toast.makeText(this, "Ghostblock OFF", Toast.LENGTH_SHORT).show()
+                      }
                   }
-                  return START_STICKY
+                  return false
               }
 
               @Suppress("DEPRECATION")
@@ -607,12 +102,12 @@ jobs:
                   val size = Point()
                   wm.defaultDisplay.getRealSize(size)
                   val rot = wm.defaultDisplay.rotation
-                  val editing = File(filesDir, "editing").exists()
-                  val now = "$rot,${size.x},${size.y},$editing,${conf.lastModified()},${conf.length()}"
+                  val off = !isOn(this) || File(filesDir, "editing").exists()
+                  val now = "$rot,${size.x},${size.y},$off,${conf.lastModified()},${conf.length()}"
                   if (now == state) return
                   state = now
                   clear()
-                  if (editing) return
+                  if (off) return
                   fun turn(x: Float, y: Float): Pair<Float, Float> = when (rot) {
                       Surface.ROTATION_90 -> y to 1f - x
                       Surface.ROTATION_180 -> 1f - x to 1f - y
@@ -626,7 +121,7 @@ jobs:
                       val lp = WindowManager.LayoutParams(
                           (kotlin.math.abs(bx - ax) * size.x).toInt().coerceAtLeast(1),
                           (kotlin.math.abs(by - ay) * size.y).toInt().coerceAtLeast(1),
-                          WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                          WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
                           WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
                               WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
                               WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
@@ -635,8 +130,8 @@ jobs:
                       lp.gravity = Gravity.TOP or Gravity.LEFT
                       lp.x = (minOf(ax, bx) * size.x).toInt()
                       lp.y = (minOf(ay, by) * size.y).toInt()
-                      val v = View(this)
-                      v.setBackgroundColor(0x22FF0000)
+                      if (Build.VERSION.SDK_INT >= 30) lp.fitInsetsTypes = 0
+                      val v = View(this) // no background = invisible
                       v.setOnTouchListener { _, _ -> true }
                       try { wm.addView(v, lp); views.add(v) } catch (_: Exception) {}
                   }
@@ -647,14 +142,235 @@ jobs:
                   views.clear()
               }
 
-              private fun stopBlocking() {
-                  isRunning = false
+              override fun onDestroy() {
+                  connected = false
                   handler.removeCallbacks(loop)
                   clear()
-                  state = ""
+                  super.onDestroy()
+              }
+          }
+          EOF
+
+          cat > $K/AutoSetupActivity.kt <<'EOF'
+          package com.inputblocker.root
+
+          import android.app.Activity
+          import android.content.pm.ActivityInfo
+          import android.graphics.Canvas
+          import android.graphics.Color
+          import android.graphics.Paint
+          import android.graphics.RectF
+          import android.os.*
+          import android.view.*
+          import android.widget.Toast
+          import java.io.File
+
+          class AutoSetupActivity : Activity() {
+              private val cell = 40f
+              private val hits = HashSet<Pair<Int, Int>>()
+              private var left = 33
+              private var boxes: List<RectF>? = null
+              private lateinit var view: View
+              private val handler = Handler(Looper.getMainLooper())
+              private val timer = object : Runnable {
+                  override fun run() {
+                      left--
+                      if (left <= 0) boxes = findBoxes() else handler.postDelayed(this, 1000)
+                      view.invalidate()
+                  }
               }
 
-              override fun onDestroy() { stopBlocking(); super.onDestroy() }
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_LOCKED
+                  window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                  view = object : View(this) {
+                      private val p = Paint().apply { textSize = 32f }
+                      override fun onDraw(c: Canvas) {
+                          c.drawColor(Color.BLACK)
+                          val found = boxes
+                          p.color = Color.RED
+                          found?.forEach {
+                              c.drawRect(it.left * width, it.top * height, it.right * width, it.bottom * height, p)
+                          }
+                          p.color = Color.WHITE
+                          val msg = when {
+                              found != null -> "${found.size} areas. Volume UP = add, Volume DOWN = cancel"
+                              left > 30 -> "Do not touch the screen. Starting in ${left - 30}"
+                              else -> "Detecting ghost touches... ${left}s (${hits.size} hits)"
+                          }
+                          c.drawText(msg, 40f, height / 2f, p)
+                          if (found != null && found.sumOf { (it.width() * it.height()).toDouble() } > 0.4)
+                              c.drawText("WARNING: very large area", 40f, height / 2f + 50f, p)
+                      }
+                      override fun onTouchEvent(e: MotionEvent): Boolean {
+                          if (boxes == null && left <= 30) {
+                              for (i in 0 until e.pointerCount) {
+                                  hit(e.getX(i), e.getY(i))
+                                  for (h in 0 until e.historySize) hit(e.getHistoricalX(i, h), e.getHistoricalY(i, h))
+                              }
+                              invalidate()
+                          }
+                          return true
+                      }
+                  }
+                  setContentView(view)
+              }
+
+              private fun hit(x: Float, y: Float) {
+                  hits.add((x / cell).toInt() to (y / cell).toInt())
+              }
+
+              private fun findBoxes(): List<RectF> {
+                  val todo = HashSet(hits)
+                  val out = mutableListOf<RectF>()
+                  val w = view.width.toFloat()
+                  val h = view.height.toFloat()
+                  while (todo.isNotEmpty()) {
+                      val first = todo.first()
+                      todo.remove(first)
+                      val stack = mutableListOf(first)
+                      var x1 = first.first; var x2 = x1
+                      var y1 = first.second; var y2 = y1
+                      while (stack.isNotEmpty()) {
+                          val (x, y) = stack.removeAt(stack.lastIndex)
+                          x1 = minOf(x1, x); x2 = maxOf(x2, x)
+                          y1 = minOf(y1, y); y2 = maxOf(y2, y)
+                          for (dx in -1..1) for (dy in -1..1) {
+                              val n = (x + dx) to (y + dy)
+                              if (todo.remove(n)) stack.add(n)
+                          }
+                      }
+                      out.add(RectF(
+                          ((x1 - 0.5f) * cell / w).coerceIn(0f, 1f), ((y1 - 0.5f) * cell / h).coerceIn(0f, 1f),
+                          ((x2 + 1.5f) * cell / w).coerceIn(0f, 1f), ((y2 + 1.5f) * cell / h).coerceIn(0f, 1f)))
+                  }
+                  return out
+              }
+
+              @Suppress("DEPRECATION")
+              private fun save() {
+                  val rot = windowManager.defaultDisplay.rotation
+                  fun s2n(x: Float, y: Float): Pair<Float, Float> = when (rot) {
+                      Surface.ROTATION_90 -> 1f - y to x
+                      Surface.ROTATION_180 -> 1f - x to 1f - y
+                      Surface.ROTATION_270 -> y to 1f - x
+                      else -> x to y
+                  }
+                  val p = ProfileManager.load(this, "default")
+                  for (b in boxes ?: return) {
+                      val (ax, ay) = s2n(b.left, b.top)
+                      val (bx, by) = s2n(b.right, b.bottom)
+                      p.regions.add(Region(type = 0,
+                          x1 = minOf(ax, bx), y1 = minOf(ay, by),
+                          x2 = maxOf(ax, bx), y2 = maxOf(ay, by),
+                          minPressure = 1f))
+                  }
+                  ProfileManager.save(this, p)
+                  ProfileManager.activate(this, "default")
+                  Toast.makeText(this, "Regions added", Toast.LENGTH_SHORT).show()
+                  finish()
+              }
+
+              override fun onKeyDown(keyCode: Int, event: KeyEvent): Boolean {
+                  if (keyCode == KeyEvent.KEYCODE_VOLUME_UP) { if (boxes != null) save(); return true }
+                  if (keyCode == KeyEvent.KEYCODE_VOLUME_DOWN) { finish(); return true }
+                  return super.onKeyDown(keyCode, event)
+              }
+
+              override fun onWindowFocusChanged(f: Boolean) {
+                  super.onWindowFocusChanged(f)
+                  if (f) window.decorView.systemUiVisibility = 5894
+              }
+              override fun onResume() {
+                  super.onResume()
+                  File(filesDir, "editing").writeText("1")
+                  hits.clear(); boxes = null; left = 33
+                  handler.postDelayed(timer, 1000)
+              }
+              override fun onPause() {
+                  handler.removeCallbacks(timer)
+                  File(filesDir, "editing").delete()
+                  super.onPause()
+              }
+          }
+          EOF
+
+          cat > $K/MainActivity.kt <<'EOF'
+          package com.inputblocker.root
+
+          import android.Manifest
+          import android.content.Intent
+          import android.os.*
+          import android.provider.Settings
+          import android.widget.*
+          import androidx.appcompat.app.AlertDialog
+          import androidx.appcompat.app.AppCompatActivity
+
+          class MainActivity : AppCompatActivity() {
+              private val handler = Handler(Looper.getMainLooper())
+              private val prefs by lazy { getSharedPreferences("ib", 0) }
+              private fun overlay() = prefs.getString("mode", "overlay") == "overlay"
+              private fun overlayRunning() = OverlayService.connected && OverlayService.isOn(this)
+              private fun running() = FilterService.isRunning || overlayRunning()
+              private val refresh = object : Runnable {
+                  override fun run() {
+                      val name = if (overlay()) "Overlay" else "Root"
+                      findViewById<TextView>(R.id.status).text = name + if (running()) ": Running" else ": Stopped"
+                      findViewById<Button>(R.id.toggle).text = if (running()) "Stop" else "Start"
+                      findViewById<Button>(R.id.mode).text = "Mode: $name (change)"
+                      handler.postDelayed(this, 1000)
+                  }
+              }
+
+              private fun toggle() {
+                  val root = Intent(this, FilterService::class.java)
+                  if (FilterService.isRunning) startService(root.setAction("STOP"))
+                  else if (overlayRunning()) OverlayService.setOn(this, false)
+                  else if (!overlay()) {
+                      OverlayService.setOn(this, false)
+                      startService(root)
+                  } else {
+                      ProfileManager.activate(this, "default")
+                      OverlayService.setOn(this, true)
+                      if (!OverlayService.connected) {
+                          Toast.makeText(this, "Turn on Ghostblock in Accessibility", Toast.LENGTH_LONG).show()
+                          startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+                      }
+                  }
+              }
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  setContentView(R.layout.activity_main)
+                  ProfileManager.ensureDefault(this)
+                  if (Build.VERSION.SDK_INT >= 33)
+                      requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 1)
+                  findViewById<Button>(R.id.toggle).setOnClickListener { toggle() }
+                  findViewById<Button>(R.id.mode).setOnClickListener {
+                      if (running()) Toast.makeText(this, "Stop first", Toast.LENGTH_SHORT).show()
+                      else AlertDialog.Builder(this).setTitle("Mode")
+                          .setItems(arrayOf("Overlay: block areas", "Root: ghost filter")) { _, w ->
+                              prefs.edit().putString("mode", if (w == 0) "overlay" else "root").apply()
+                          }.show()
+                  }
+                  findViewById<Button>(R.id.setup).setOnClickListener {
+                      AlertDialog.Builder(this).setTitle("Set up regions")
+                          .setItems(arrayOf("Visual: auto detect (30s)", "Manual")) { _, w ->
+                              val c = if (w == 0) AutoSetupActivity::class.java else RegionEditorActivity::class.java
+                              startActivity(Intent(this, c))
+                          }.show()
+                  }
+                  findViewById<Button>(R.id.log).setOnClickListener {
+                      startActivity(Intent(this, GhostLogActivity::class.java))
+                  }
+                  val boot = findViewById<CheckBox>(R.id.boot_check)
+                  boot.isChecked = prefs.getBoolean("boot_start", false)
+                  boot.setOnCheckedChangeListener { _, c -> prefs.edit().putBoolean("boot_start", c).apply() }
+              }
+
+              override fun onResume() { super.onResume(); handler.post(refresh) }
+              override fun onPause() { handler.removeCallbacks(refresh); super.onPause() }
           }
           EOF
 
@@ -668,50 +384,111 @@ jobs:
 
           class BootReceiver : BroadcastReceiver() {
               override fun onReceive(context: Context, intent: Intent?) {
-                  val prefs = context.getSharedPreferences("ib", Context.MODE_PRIVATE)
-                  if (!prefs.getBoolean("boot_start", false)) return
-                  val cls = if (prefs.getString("mode", "root") == "overlay") OverlayService::class.java
-                            else FilterService::class.java
-                  try { ContextCompat.startForegroundService(context, Intent(context, cls)) }
+                  val prefs = context.getSharedPreferences("ib", 0)
+                  if (!prefs.getBoolean("boot_start", false) || prefs.getString("mode", "overlay") != "root") return
+                  try { ContextCompat.startForegroundService(context, Intent(context, FilterService::class.java)) }
                   catch (_: Exception) {}
               }
           }
           EOF
 
           python3 - <<'EOF'
+          w = 'android:layout_width="match_parent" android:layout_height="wrap_content"'
+          rows = ''.join(f'<Button android:id="@+id/{i}" {w} android:text="{i}"/>\n'
+                         for i in ['toggle', 'setup', 'log', 'mode'])
+          rows = rows.replace('text="setup"', 'text="Set up"').replace('text="log"', 'text="Ghost Log"')
+          open('app/src/main/res/layout/activity_main.xml', 'w').write(
+              '<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android" '
+              'android:orientation="vertical" android:padding="16dp" '
+              'android:layout_width="match_parent" android:layout_height="match_parent">\n'
+              f'<TextView android:id="@+id/status" {w} android:textSize="18sp"/>\n'
+              f'<CheckBox android:id="@+id/boot_check" {w} android:text="Auto start on boot (root mode)"/>\n'
+              + rows + '</LinearLayout>\n')
+
           def edit(path, old, new):
               t = open(path).read()
               assert old in t, path + ': ' + old
               open(path, 'w').write(t.replace(old, new, 1))
+
           m = 'app/src/main/AndroidManifest.xml'
-          edit(m, '<application', '<uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW"/>\n    <application')
-          edit(m, '</application>', '    <service android:name=".OverlayService" android:foregroundServiceType="dataSync" android:exported="false"/>\n    </application>')
-          edit('app/src/main/java/com/inputblocker/root/RegionEditorActivity.kt',
-               'setContentView(R.layout.activity_region_editor)',
-               'setContentView(R.layout.activity_region_editor)\n        window.decorView.systemUiVisibility = 5894')
+          edit(m, '<service android:name=".OverlayService" android:foregroundServiceType="dataSync" android:exported="false"/>',
+              '<service android:name=".OverlayService" android:exported="true" '
+              'android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">'
+              '<intent-filter><action android:name="android.accessibilityservice.AccessibilityService"/></intent-filter>'
+              '<meta-data android:name="android.accessibilityservice" android:resource="@xml/a11y"/>'
+              '</service>\n    <activity android:name=".AutoSetupActivity"/>')
+
+          k = 'app/src/main/java/com/inputblocker/root/'
+          edit(k + 'RegionEditorView.kt', 'minPressure = 0.10f,', 'minPressure = 1f,')
+          a = k + 'RegionEditorActivity.kt'
+          edit(a, 'File(filesDir, "editing").delete()',
+              'File(filesDir, "editing").delete()\n        ProfileManager.activate(this, profileName)')
+          edit(a, 'private var profile = Profile("default")',
+              'private var profile = Profile("default")\n'
+              '    override fun onWindowFocusChanged(f: Boolean) {\n'
+              '        super.onWindowFocusChanged(f)\n'
+              '        if (f) window.decorView.systemUiVisibility = 5894\n'
+              '    }')
+          edit(a, 'findViewById<Button>(R.id.delete)',
+              'findViewById<Button>(R.id.bar_move).setOnClickListener {\n'
+              '            val bar = findViewById<android.view.View>(R.id.control_bar)\n'
+              '            val lp = bar.layoutParams as FrameLayout.LayoutParams\n'
+              '            lp.gravity = if (lp.gravity == android.view.Gravity.TOP) android.view.Gravity.BOTTOM else android.view.Gravity.TOP\n'
+              '            bar.layoutParams = lp\n'
+              '        }\n'
+              '        findViewById<Button>(R.id.delete)')
+          edit('app/src/main/res/layout/activity_region_editor.xml', '<Button android:id="@+id/delete"',
+              '<Button android:id="@+id/bar_move" android:layout_width="wrap_content" '
+              'android:layout_height="wrap_content" android:text="Move bar"/>\n'
+              '<Button android:id="@+id/delete"')
           EOF
-          echo "fixes applied"
-          FIX_END
+
+          python3 - <<'EOF'
+          import re
+          k = 'app/src/main/java/com/inputblocker/root/'
+          def edit(path, old, new):
+              t = open(path).read()
+              assert old in t, path + ': ' + old
+              open(path, 'w').write(t.replace(old, new))
+
+          a = k + 'AutoSetupActivity.kt'
+          t = open(a).read()
+          open(a, 'w').write(re.sub(r'(?<!\.)\bleft\b', 'secs', t))
+          edit(a, 'KEYCODE_VOLUME_UP', 'KEYCODE_TMP')
+          edit(a, 'KEYCODE_VOLUME_DOWN', 'KEYCODE_VOLUME_UP')
+          edit(a, 'KEYCODE_TMP', 'KEYCODE_VOLUME_DOWN')
+          edit(a, 'Volume UP = add, Volume DOWN = cancel',
+               'Volume DOWN = add, Volume UP = cancel')
+
+          edit(k + 'OverlayService.kt', 'KEYCODE_VOLUME_DOWN', 'KEYCODE_HOME')
+          edit('app/src/main/res/values/a11y.xml', 'Volume Down 3 times', 'Home 3 times')
+          EOF
+          FIX5_END
+
           cat > /tmp/run.py <<'RUN_END'
           import os, subprocess, sys, yaml
           def git(*a):
               return subprocess.run(['git', *a], capture_output=True, text=True).stdout
-          def find(text):
-              try:
-                  for job in yaml.safe_load(text)['jobs'].values():
-                      if any(str(x.get('name', '')).startswith('Rename package') for x in job['steps']):
-                          return job['steps']
-              except Exception:
-                  return None
-          # Newest committed workflow that still has the original steps
-          steps = None
+          steps = v4 = None
           for c in git('log', '--format=%H', '--', '.github/workflows').split():
               for f in git('ls-tree', '-r', '--name-only', c, '--', '.github/workflows').splitlines():
-                  steps = steps or find(git('show', c + ':' + f))
-              if steps:
+                  try:
+                      jobs = list(yaml.safe_load(git('show', c + ':' + f))['jobs'].values())
+                  except Exception:
+                      continue
+                  for job in jobs:
+                      s = job.get('steps', [])
+                      if not steps and any(str(x.get('name', '')).startswith('Rename package') for x in s):
+                          steps = s
+                      for x in s:
+                          r = x.get('run', '')
+                          if not v4 and x.get('name') == 'Build with fixes' and "<<'FIX_END'\n" in r:
+                              v4 = r.split("<<'FIX_END'\n", 1)[1].split("\nFIX_END\n", 1)[0]
+              if steps and v4:
                   break
-          if not steps:
-              sys.exit('Original workflow not found in git history')
+          if not steps or not v4:
+              sys.exit('Old workflows not found in git history')
+          open('/tmp/fix.sh', 'w').write(v4 + '\n')
           env = dict(os.environ)
           def sh(cmd):
               subprocess.run(['bash', '-e', '-c', cmd], check=True, env=env)
@@ -724,8 +501,8 @@ jobs:
               if 'run' not in s or name == 'Apply v4 fixes':
                   continue
               if name.startswith('Rename package'):
-                  print('=== Apply fixes ===', flush=True)
                   sh('bash /tmp/fix.sh')
+                  sh('bash /tmp/fix5.sh')
               print('=== ' + name + ' ===', flush=True)
               sh(s['run'])
           RUN_END
@@ -734,6 +511,6 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: Ghostblock-debug-apk-v1
+          name: Ghostblock-v5
           path: app/build/outputs/apk/debug/*.apk
           if-no-files-found: error
