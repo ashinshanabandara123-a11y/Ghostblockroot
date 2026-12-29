@@ -458,8 +458,20 @@ jobs:
           f = k + 'FilterService.kt'
           edit(f, 'if (screenOn) startDaemon() else stopDaemon()',
               'if (screenOn) startDaemon()')
-          edit(f, 'private fun ended(p: Process?) {\n                Handler(Looper.getMainLooper()).post {\n                    if (isRunning && proc === p) { stopFilter(); stopForeground(true); stopSelf() }\n                }\n            }',
-              'private fun ended(p: Process?) {\n                Handler(Looper.getMainLooper()).post {\n                    if (isRunning && proc === p) {\n                        proc = null\n                        if (screenOn) startDaemon()\n                    }\n                }\n            }')
+          edit(f,
+              'private fun ended(p: Process?) {\n'
+              '    Handler(Looper.getMainLooper()).post {\n'
+              '        if (isRunning && proc === p) { stopFilter(); stopForeground(true); stopSelf() }\n'
+              '    }\n'
+              '}',
+              'private fun ended(p: Process?) {\n'
+              '    Handler(Looper.getMainLooper()).post {\n'
+              '        if (isRunning && proc === p) {\n'
+              '            proc = null\n'
+              '            if (screenOn) startDaemon()\n'
+              '        }\n'
+              '    }\n'
+              '}')
           edit(f, 'Thread.sleep(30_000)', 'Thread.sleep(60_000)')
 
           mc = 'app/src/main/cpp/main.cpp'
