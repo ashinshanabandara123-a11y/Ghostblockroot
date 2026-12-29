@@ -405,6 +405,8 @@ jobs:
           EOF
 
           python3 - <<'EOF'
+          import re
+
           w = 'android:layout_width="match_parent" android:layout_height="wrap_content"'
           rows = ''.join(f'<Button android:id="@+id/{i}" {w} android:text="{i}"/>\n'
                          for i in ['toggle', 'setup', 'log', 'mode'])
@@ -454,25 +456,27 @@ jobs:
               'android:layout_height="wrap_content" android:text="Move bar"/>\n'
               '<Button android:id="@+id/delete"')
 
-          # --- v7 Fix: Keep FilterService alive across SCREEN_OFF/ON (no kill on screen off) ---
+          # --- v7 Fix: Keep FilterService alive across SCREEN_OFF/ON (indent-safe) ---
           f = k + 'FilterService.kt'
-          edit(f, 'if (screenOn) startDaemon() else stopDaemon()',
-              'if (screenOn) startDaemon()')
-          edit(f,
-              'private fun ended(p: Process?) {\n'
-              '    Handler(Looper.getMainLooper()).post {\n'
-              '        if (isRunning && proc === p) { stopFilter(); stopForeground(true); stopSelf() }\n'
-              '    }\n'
-              '}',
-              'private fun ended(p: Process?) {\n'
-              '    Handler(Looper.getMainLooper()).post {\n'
-              '        if (isRunning && proc === p) {\n'
-              '            proc = null\n'
-              '            if (screenOn) startDaemon()\n'
-              '        }\n'
-              '    }\n'
-              '}')
-          edit(f, 'Thread.sleep(30_000)', 'Thread.sleep(60_000)')
+          ft = open(f).read()
+          ft = ft.replace('if (screenOn) startDaemon() else stopDaemon()', 'if (screenOn) startDaemon()')
+          ft = ft.replace('Thread.sleep(30_000)', 'Thread.sleep(60_000)')
+          ft_new, n_ended = re.subn(
+              r'([ \t]*)private fun ended\(p: Process\?\)\s*\{.*?\n\1\}',
+              r'\1private fun ended(p: Process?) {\n'
+              r'\1    Handler(Looper.getMainLooper()).post {\n'
+              r'\1        if (isRunning && proc === p) {\n'
+              r'\1            proc = null\n'
+              r'\1            if (screenOn) startDaemon()\n'
+              r'\1        }\n'
+              r'\1    }\n'
+              r'\1}',
+              ft,
+              count=1,
+              flags=re.DOTALL,
+          )
+          assert n_ended == 1, f + ': ended() not found'
+          open(f, 'w').write(ft_new)
 
           mc = 'app/src/main/cpp/main.cpp'
           edit(mc, 'poll(fds.data(), fds.size(), 100)', 'poll(fds.data(), fds.size(), 500)')
