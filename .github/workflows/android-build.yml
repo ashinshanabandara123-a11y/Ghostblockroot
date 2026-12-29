@@ -20,7 +20,7 @@ jobs:
         with:
           gradle-version: '8.1'
 
-      - name: Build v5
+      - name: Build v6
         run: |
           cat > /tmp/fix5.sh <<'FIX5_END'
           set -euo pipefail
@@ -68,7 +68,10 @@ jobs:
               private var lastPress = 0L
               private val wm by lazy { getSystemService(WINDOW_SERVICE) as WindowManager }
               private val loop = object : Runnable {
-                  override fun run() { update(); handler.postDelayed(this, 500) }
+                  override fun run() {
+                      update()
+                      handler.postDelayed(this, 2000)
+                  }
               }
 
               override fun onServiceConnected() {
@@ -80,7 +83,7 @@ jobs:
               override fun onAccessibilityEvent(event: AccessibilityEvent?) {}
               override fun onInterrupt() {}
 
-              // Emergency off: Volume Down x3
+              // Emergency off: Volume Down x3 (remapped to Home x3 in post-patch)
               override fun onKeyEvent(event: KeyEvent): Boolean {
                   if (event.keyCode == KeyEvent.KEYCODE_VOLUME_DOWN &&
                       event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0 && isOn(this)) {
@@ -98,11 +101,16 @@ jobs:
 
               @Suppress("DEPRECATION")
               private fun update() {
+                  val on = isOn(this)
+                  if (!on) {
+                      if (views.isNotEmpty()) { clear(); state = "" }
+                      return
+                  }
                   val conf = ProfileManager.activeConf(this)
                   val size = Point()
                   wm.defaultDisplay.getRealSize(size)
                   val rot = wm.defaultDisplay.rotation
-                  val off = !isOn(this) || File(filesDir, "editing").exists()
+                  val off = File(filesDir, "editing").exists()
                   val now = "$rot,${size.x},${size.y},$off,${conf.lastModified()},${conf.length()}"
                   if (now == state) return
                   state = now
@@ -441,6 +449,23 @@ jobs:
               '<Button android:id="@+id/bar_move" android:layout_width="wrap_content" '
               'android:layout_height="wrap_content" android:text="Move bar"/>\n'
               '<Button android:id="@+id/delete"')
+
+          # --- v6 Fixes: Root screen-off race condition + Battery optimization ---
+          f = k + 'FilterService.kt'
+          edit(f, '@Volatile private var screenOn = true',
+              '@Volatile private var screenOn = true\n    @Volatile private var intentionalStop = false')
+          edit(f, 'Thread.sleep(30_000)', 'Thread.sleep(60_000)')
+          edit(f, 'if (screenOn) startDaemon() else stopDaemon()',
+              'if (screenOn) startDaemon() else stopDaemon(keepAlive = true)')
+          edit(f, 'private fun startDaemon() = queue.execute {\n        if (!isRunning || !screenOn || proc != null) return@execute',
+              'private fun startDaemon() = queue.execute {\n        intentionalStop = false\n        if (!isRunning || !screenOn || proc != null) return@execute')
+          edit(f, 'if (isRunning && proc === p) { stopFilter(); stopForeground(true); stopSelf() }',
+              'if (isRunning && !intentionalStop && proc === p) { stopFilter(); stopForeground(true); stopSelf() }')
+          edit(f, 'private fun stopDaemon() = queue.execute {\n        val old = proc\n        proc = null',
+              'private fun stopDaemon(keepAlive: Boolean = false) = queue.execute {\n        intentionalStop = keepAlive\n        val old = proc\n        proc = null')
+
+          mc = 'app/src/main/cpp/main.cpp'
+          edit(mc, 'poll(fds.data(), fds.size(), 100)', 'poll(fds.data(), fds.size(), 500)')
           EOF
 
           python3 - <<'EOF'
@@ -511,6 +536,6 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: Ghostblock-v5
+          name: Ghostblock-v6
           path: app/build/outputs/apk/debug/*.apk
           if-no-files-found: error
