@@ -20,7 +20,7 @@ jobs:
         with:
           gradle-version: '8.1'
 
-      - name: Build v6
+      - name: Build v7
         run: |
           cat > /tmp/fix5.sh <<'FIX5_END'
           set -euo pipefail
@@ -83,7 +83,6 @@ jobs:
               override fun onAccessibilityEvent(event: AccessibilityEvent?) {}
               override fun onInterrupt() {}
 
-              // Emergency off: Volume Down x3 (remapped to Home x3 in post-patch)
               override fun onKeyEvent(event: KeyEvent): Boolean {
                   if (event.keyCode == KeyEvent.KEYCODE_VOLUME_DOWN &&
                       event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0 && isOn(this)) {
@@ -139,7 +138,7 @@ jobs:
                       lp.x = (minOf(ax, bx) * size.x).toInt()
                       lp.y = (minOf(ay, by) * size.y).toInt()
                       if (Build.VERSION.SDK_INT >= 30) lp.fitInsetsTypes = 0
-                      val v = View(this) // no background = invisible
+                      val v = View(this)
                       v.setOnTouchListener { _, _ -> true }
                       try { wm.addView(v, lp); views.add(v) } catch (_: Exception) {}
                   }
@@ -314,13 +313,18 @@ jobs:
           import android.widget.*
           import androidx.appcompat.app.AlertDialog
           import androidx.appcompat.app.AppCompatActivity
+          import java.io.File
 
           class MainActivity : AppCompatActivity() {
               private val handler = Handler(Looper.getMainLooper())
               private val prefs by lazy { getSharedPreferences("ib", 0) }
               private fun overlay() = prefs.getString("mode", "overlay") == "overlay"
               private fun overlayRunning() = OverlayService.connected && OverlayService.isOn(this)
-              private fun running() = FilterService.isRunning || overlayRunning()
+              private fun rootAlive(): Boolean {
+                  val hb = File(filesDir, "heartbeat")
+                  return FilterService.isRunning || (hb.exists() && System.currentTimeMillis() - hb.lastModified() < 95_000)
+              }
+              private fun running() = rootAlive() || overlayRunning()
               private val refresh = object : Runnable {
                   override fun run() {
                       val name = if (overlay()) "Overlay" else "Root"
@@ -333,7 +337,7 @@ jobs:
 
               private fun toggle() {
                   val root = Intent(this, FilterService::class.java)
-                  if (FilterService.isRunning) startService(root.setAction("STOP"))
+                  if (running() && !overlay()) startService(root.setAction("STOP"))
                   else if (overlayRunning()) OverlayService.setOn(this, false)
                   else if (!overlay()) {
                       OverlayService.setOn(this, false)
@@ -450,19 +454,13 @@ jobs:
               'android:layout_height="wrap_content" android:text="Move bar"/>\n'
               '<Button android:id="@+id/delete"')
 
-          # --- v6 Fixes: Root screen-off race condition + Battery optimization ---
+          # --- v7 Fix: Keep FilterService alive across SCREEN_OFF/ON (no kill on screen off) ---
           f = k + 'FilterService.kt'
-          edit(f, '@Volatile private var screenOn = true',
-              '@Volatile private var screenOn = true\n    @Volatile private var intentionalStop = false')
-          edit(f, 'Thread.sleep(30_000)', 'Thread.sleep(60_000)')
           edit(f, 'if (screenOn) startDaemon() else stopDaemon()',
-              'if (screenOn) startDaemon() else stopDaemon(keepAlive = true)')
-          edit(f, 'private fun startDaemon() = queue.execute {\n        if (!isRunning || !screenOn || proc != null) return@execute',
-              'private fun startDaemon() = queue.execute {\n        intentionalStop = false\n        if (!isRunning || !screenOn || proc != null) return@execute')
-          edit(f, 'if (isRunning && proc === p) { stopFilter(); stopForeground(true); stopSelf() }',
-              'if (isRunning && !intentionalStop && proc === p) { stopFilter(); stopForeground(true); stopSelf() }')
-          edit(f, 'private fun stopDaemon() = queue.execute {\n        val old = proc\n        proc = null',
-              'private fun stopDaemon(keepAlive: Boolean = false) = queue.execute {\n        intentionalStop = keepAlive\n        val old = proc\n        proc = null')
+              'if (screenOn) startDaemon()')
+          edit(f, 'private fun ended(p: Process?) {\n                Handler(Looper.getMainLooper()).post {\n                    if (isRunning && proc === p) { stopFilter(); stopForeground(true); stopSelf() }\n                }\n            }',
+              'private fun ended(p: Process?) {\n                Handler(Looper.getMainLooper()).post {\n                    if (isRunning && proc === p) {\n                        proc = null\n                        if (screenOn) startDaemon()\n                    }\n                }\n            }')
+          edit(f, 'Thread.sleep(30_000)', 'Thread.sleep(60_000)')
 
           mc = 'app/src/main/cpp/main.cpp'
           edit(mc, 'poll(fds.data(), fds.size(), 100)', 'poll(fds.data(), fds.size(), 500)')
@@ -536,6 +534,6 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: Ghostblock-v6
+          name: Ghostblock-v7
           path: app/build/outputs/apk/debug/*.apk
           if-no-files-found: error
